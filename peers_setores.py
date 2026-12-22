@@ -12,12 +12,16 @@ Precisa so do sql_func.py ao lado.
   * Desempenho: peers FICs no cadastro CVM atual; VL_QUOTA diario do INF_DIARIO. Nossos pela mesma fonte se
     houver fundos_cnpj.json; CDI de FUNDOS_DADOS_INDICES (mesma serie do attribution).
   * DL/EBITDA por CNPJ do emissor a partir dos DFP/ITR publicos da CVM.
+  * Referencia publica ref/ (ao lado do script; ref/atualizar_referencia.py): codigo -> CNPJ do emissor (SND x B3),
+    DL/EBITDA e grupo/setor dos emissores (CVM), universo de fundos de credito e retornos (CVM). O painel so le; a
+    checagem diaria (1 request, em segundo plano, no maximo 1x por dia) dispara o atualizador incremental, que grava o
+    delta em <cache>/ref. Os JSONs manuais (emissores_confirmados, classificacao_ativos_usuario) continuam mandando.
 SQL somente leitura e sempre filtrado por data. Offline somente por falha de conexao/timeout, com manifesto e aviso
 explicito no log e no HTML.
 
 Pastas (CE_DADOS_DIR; sem a variavel, "Cache Scripts" ao lado deste arquivo):
-  <dados>\peers\configuracoes\  peers_grupos.json, ativos_monitorados.json, emissores_confirmados.json,
-                                classificacao_ativos_usuario.json (opcional),
+  <dados>\peers\configuracoes\  peers_grupos.json (obrigatorio), ativos_monitorados.json,
+                                emissores_confirmados.json e classificacao_ativos_usuario.json (opcionais: sem eles, ref/),
                                 fundos_cnpj.json (opcional: {"Dual": "CNPJ da classe", ...})  [PEERS_CONFIG_DIR]
   <dados>\peers\cache\          CDA, INF_DIARIO, SND, cadastro, posicoes, DFP/ITR             [PEERS_CACHE_DIR]
   <dados>\peers\saida\          tabelas de grupos/setores; HTML em CE_LOCAL_DIR\saida
@@ -80,6 +84,9 @@ PEERS_GRUPOS = CONFIG_DIR / "peers_grupos.json"
 ATIVOS_MONITORADOS = CONFIG_DIR / "ativos_monitorados.json"
 EMISSORES_CONFIRMADOS = CONFIG_DIR / "emissores_confirmados.json"
 FUNDOS_CNPJ = CONFIG_DIR / "fundos_cnpj.json"     # opcional: {"Dual": "CNPJ da classe", ...} -> cotas INF_DIARIO dos nossos
+REF_DIR = Path(os.environ.get("PEERS_REF_DIR") or PASTA / "ref")   # referencia publica (vai no repo, ao lado do script)
+REF_LOCAL = CACHE / "ref"                                         # delta da checagem diaria (fora do repo)
+REF_ESTADO = CACHE / "ref_estado.json"                            # ultima foto lida + resultado da checagem do dia
 
 
 # ============================== ESCRITA / LEITURA ==============================
@@ -1358,6 +1365,302 @@ def le_alavancagem_emissores(cnpjs, base):
                         "sem indicador alternativo de metodologia diferente da formula "
                         "(2.01.04 + 2.02.01 - 1.01.01) / (3.05 + D&A LTM).")
     return result
+
+
+# ============================== REFERENCIA PUBLICA (ref/) ==============================
+# Tabelas publicas geradas por ref/atualizar_referencia.py (SND, B3, CVM, ANBIMA): universo de debentures com o CNPJ do
+# emissor, DL/EBITDA dos emissores (CVM DFP/ITR), grupo/setor e o universo de fundos de credito com retornos.
+# O painel so LE estes arquivos. A checagem diaria (no maximo 1 request por dia, em segundo plano) so dispara o
+# atualizador incremental, que grava o delta em <cache>/ref (nunca no repo) para a proxima execucao.
+REF_ARQS = {"deb": "debentures.csv.gz", "fin": "emissores_financeiros.csv.gz", "gs": "emissores_grupo_setor.csv.gz",
+            "fu": "fundos_universo.csv.gz", "fr": "fundos_retornos.csv.gz"}
+REF_COLS = {
+    "deb": ("codigo", "emissor", "cnpj_emissor", "cnpj_confianca", "setor_grupo", "visto_em"),
+    "fin": ("cnpj_emissor", "emissor", "periodo", "entrega", "dl_ebitda", "ebitda_negativo", "plano_padrao",
+            "usa_demonstracoes_controlador", "nome_demonstracoes"),
+    "gs": ("cnpj_emissor", "grupo_economico", "setor", "confianca_grupo", "confianca_setor"),
+    "fu": ("cnpj_classe", "nome", "gestor", "pl", "previdencia", "pct_credito_privado"),
+    "fr": ("cnpj_classe", "data_base", "ret_1m", "ret_3m", "ret_6m", "ret_12m", "ret_24m", "vol_12m",
+           "max_drawdown_12m", "salto_cota_24m"),
+}
+REF_MANIF = {"deb": "debentures_manifest.json", "fin": "emissores_manifest.json", "fu": "fundos_manifest.json"}
+REF_URL_CHECK = "https://dados.cvm.gov.br/dados/CIA_ABERTA/DOC/{}/DADOS/"   # listagem DFP/ITR (datas dos zips)
+REF_LEV_MUDOU = 0.1                    # |delta DL/EBITDA| (x) que entra na lista "DL/EBITDA alterados"
+REF_CHECK = {}                         # resultado da checagem em segundo plano (thread)
+
+
+def _ref_gravando():
+    """Atualizador em segundo plano gravando no delta local (trava com menos de 3 h)."""
+    trava = REF_LOCAL / ".atualizando"
+    return trava.exists() and time.time() - trava.stat().st_mtime < 3 * 3600
+
+
+def ref_arquivo(nome):
+    """Copia mais nova entre o repo (ref/) e o delta local (<cache>/ref). Atualizador gravando no delta: usa o repo."""
+    gravando = _ref_gravando()
+    cands = [p for p in (REF_LOCAL / nome, REF_DIR / nome) if p.exists() and not (gravando and p.parent == REF_LOCAL)]
+    return max(cands, key=lambda p: p.stat().st_mtime_ns) if cands else None
+
+
+def le_referencia():
+    """{chave: DataFrame de str} das tabelas de ref/ + manifestos. Sem a pasta: {} e o painel segue como antes."""
+    t0 = time.perf_counter()
+    ref = {"tabelas": {}, "manifestos": {}, "origem": {}}
+    for k, nome in REF_ARQS.items():
+        p = ref_arquivo(nome)
+        if p is None:
+            continue
+        cols = set(REF_COLS[k])
+        try:
+            ref["tabelas"][k] = pd.read_csv(p, dtype=str, keep_default_na=False, usecols=lambda c: c in cols)
+        except (OSError, ValueError, EOFError, zipfile.BadZipFile, gzip.BadGzipFile) as erro:
+            log(f"ATENCAO: referencia {p} ilegivel ({type(erro).__name__}: {erro}); " + ("usando a do repo." if p.parent == REF_LOCAL and (REF_DIR / nome).exists() else "ignorada."))
+            if p.parent != REF_LOCAL or not (REF_DIR / nome).exists():
+                continue
+            p = REF_DIR / nome                                    # delta local quebrado (atualizador interrompido): repo
+            with suppress(OSError, ValueError, EOFError, zipfile.BadZipFile, gzip.BadGzipFile):
+                ref["tabelas"][k] = pd.read_csv(p, dtype=str, keep_default_na=False, usecols=lambda c: c in cols)
+            if k not in ref["tabelas"]:
+                continue
+        ref["origem"][nome] = ("local " if p.parent == REF_LOCAL else "repo ") + date.fromtimestamp(p.stat().st_mtime).isoformat()
+    for k, nome in REF_MANIF.items():
+        p = ref_arquivo(nome)
+        with suppress(OSError, ValueError, AttributeError):
+            if p is not None:
+                ref["manifestos"][k] = json.loads(p.read_text(encoding="utf-8"))
+    if ref["tabelas"]:
+        log(f"Referencia ref/: {', '.join(f'{k} {len(v):,}' for k, v in ref['tabelas'].items())} linhas "
+            f"({time.perf_counter() - t0:.2f}s)")
+    else:
+        log(f"ATENCAO: sem referencia publica em {REF_DIR}; visoes de risco por emissor/fundo do mercado ficam vazias.")
+    return ref
+
+
+def ref_emissores(ref, confiancas=("alta", "media")):
+    """codigo -> CNPJ do emissor (SND x B3) com a confianca pedida."""
+    d = ref["tabelas"].get("deb")
+    if d is None:
+        return {}
+    d = d[d.cnpj_confianca.isin(confiancas) & d.cnpj_emissor.str.fullmatch(r"\d{14}")]
+    return dict(zip(d.codigo.str.upper(), d.cnpj_emissor))
+
+
+def ref_alavancagem(ref):
+    """CNPJ -> [DL/EBITDA ultimo, periodo, DL/EBITDA anterior, periodo anterior, nome, avisos]. EBITDA negativo e
+    banco/seguradora (plano de contas nao padrao): valor None e aviso. Calculado 1x por leitura (memo em ref)."""
+    if "_lev" in ref:
+        return ref["_lev"]
+    f = ref["tabelas"].get("fin")
+    if f is None or f.empty:
+        ref["_lev"] = {}
+        return {}
+    v = pd.to_numeric(f.dl_ebitda, errors="coerce")
+    f = f.assign(v=v.where(f.ebitda_negativo.ne("True") & f.plano_padrao.ne("False") & np.isfinite(v)).round(3))
+    f = f.sort_values(["cnpj_emissor", "periodo"], kind="stable")
+    u = f.drop_duplicates("cnpj_emissor", keep="last")
+    p0 = f.drop(u.index).drop_duplicates("cnpj_emissor", keep="last").set_index("cnpj_emissor")
+    av = (np.where(u.ebitda_negativo.eq("True"), "EBITDA negativo; ", "")
+          + np.where(u.plano_padrao.eq("False"), "plano de contas nao padrao (banco/seguradora); ", "")
+          + np.where(u.usa_demonstracoes_controlador.eq("True"), "demonstracoes do controlador: " + u.nome_demonstracoes, ""))
+    nn = lambda x: None if x != x else float(x)
+    v0, per0 = p0.v.to_dict(), p0.periodo.to_dict()
+    ref["_lev"] = {c: [nn(x), per, nn(v0.get(c, np.nan)), per0.get(c, ""), nome, a.strip("; ")]
+                   for c, x, per, nome, a in zip(u.cnpj_emissor, u.v, u.periodo, u.emissor, av)}
+    return ref["_lev"]
+
+
+def aplica_referencia_classificacao(cad, cods, ref):
+    """Preenche grupo/setor vazios pelo CNPJ do emissor na referencia (grupo/setor CVM). Nao troca o que o cadastro
+    ja tem; o JSON do usuario (classificacao_ativos_usuario.json), aplicado depois, continua mandando."""
+    em, gs = ref_emissores(ref, ("alta", "media", "conflito", "baixa")), ref["tabelas"].get("gs")
+    if not em or gs is None:
+        return 0
+    gs = gs.set_index("cnpj_emissor")
+    deb = ref["tabelas"]["deb"].set_index("codigo")
+    n = 0
+    for codigo in sorted(set(cods)):
+        if tipo_codigo(codigo) != "ok":
+            continue
+        cnpj = em.get(codigo.upper())
+        if not cnpj:
+            continue
+        k = cad.get(codigo)
+        if k is None:
+            k = cad[codigo] = {"raw": {}, "grupo": "", "setor": "", "fg": "", "fs": ""}
+        g = gs.loc[cnpj] if cnpj in gs.index else None
+        grupo = txt(g.grupo_economico) if g is not None else ""
+        setor = (txt(g.setor) if g is not None else "") or (txt(deb.at[codigo, "setor_grupo"]) if codigo in deb.index else "")
+        mudou = False
+        if not k.get("grupo") and grupo:
+            k["grupo"], k["fg"], mudou = grupo, "ref CVM", True
+        if not k.get("setor") and setor:
+            k["setor"], k["fs"], mudou = setor, "ref CVM", True
+        n += mudou
+    if n:
+        log(f"  referencia: grupo/setor preenchidos em {n} codigos sem classificacao no cadastro")
+    return n
+
+
+def _fundos_ref(ref, cnpjs):
+    """Retornos (fracao -> %) e cadastro do universo de fundos de credito da referencia, so dos CNPJs pedidos."""
+    fr, fu = ref["tabelas"].get("fr"), ref["tabelas"].get("fu")
+    cnpjs = {canonical_cnpj(c) for c in cnpjs} - {""}
+    out_r, out_u, data = {}, {}, ""
+    if fr is not None and not fr.empty:
+        fr = fr.assign(c=fr.cnpj_classe.map(canonical_cnpj))
+        fr = fr[fr.c.isin(cnpjs)]
+        pct = lambda v: rnd(num(v) * 100, 4) if np.isfinite(num(v)) else None
+        for r in fr.itertuples(index=False):
+            out_r[r.c] = [pct(r.ret_1m), pct(r.ret_3m), pct(r.ret_6m), pct(r.ret_12m), pct(r.ret_24m), pct(r.vol_12m),
+                          pct(r.max_drawdown_12m), r.salto_cota_24m == "True"]
+        data = max(fr.data_base, default="")
+    if fu is not None and not fu.empty:
+        fu = fu.assign(c=fu.cnpj_classe.map(canonical_cnpj))
+        for r in fu[fu.c.isin(cnpjs)].itertuples(index=False):
+            out_u[r.c] = [r.nome, r.gestor, rnd(num(r.pl) / 1e6, 1) if np.isfinite(num(r.pl)) else None,
+                          r.previdencia == "True", rnd(num(r.pct_credito_privado) * 100, 1) if np.isfinite(num(r.pct_credito_privado)) else None]
+    return out_r, out_u, data
+
+
+def payload_risco(ref, codigos, cnpjs_fundos, credito):
+    """Chave aditiva RK: DL/EBITDA da referencia por emissor, codigo -> CNPJ quando o painel nao tem, retornos dos fundos."""
+    em = ref_emissores(ref)
+    lev = ref_alavancagem(ref)
+    ac = {}
+    for c in codigos:
+        if tipo_codigo(c) not in ("ok", "comp") or c in credito.get("assets", {}):
+            continue
+        ids = {em.get(p.strip().upper()) for p in c.split("/")}
+        if len(ids) == 1 and None not in ids:
+            ac[c] = ids.pop()
+    usados = set(ac.values()) | set(credito.get("assets", {}).values())
+    fr, fu, data = _fundos_ref(ref, cnpjs_fundos)
+    return {"lev": {c: v for c, v in lev.items() if c in usados}, "ac": ac, "fr": fr, "fu": fu, "dt": data}
+
+
+def _ref_assinatura():
+    return {n: [p.stat().st_size, p.stat().st_mtime_ns] for n in REF_ARQS.values() if (p := ref_arquivo(n))}
+
+
+def _checa_listagem():
+    """Thread: 1 GET curto na listagem DFP/ITR da CVM (datas dos zips do ano). Sem rede: anota e sai."""
+    ano = date.today().year
+    try:
+        sig = {}
+        for kind in ("ITR", "DFP"):
+            r = requests.get(REF_URL_CHECK.format(kind), timeout=(3, 5), headers={"User-Agent": "paineis-credito/ref"})
+            r.raise_for_status()
+            sig[kind] = re.findall(rf"{kind.lower()}_cia_aberta_{ano}\.zip</a>\s+(\d{{2}}-\w{{3}}-\d{{4}} \d{{2}}:\d{{2}})", r.text)[:1]
+        REF_CHECK.update(ok=True, sig=sig)
+    except Exception as erro:                                     # noqa: BLE001 (checagem opcional; nunca derruba)
+        REF_CHECK.update(ok=False, erro=type(erro).__name__ + (f" {erro.response.status_code}" if getattr(erro, "response", None) is not None else ""))
+
+
+def ref_inicia_checagem():
+    """No maximo 1x por dia (marcada no inicio); PEERS_REF_AUTO=0 desliga. Nao espera: roda em thread daemon."""
+    import threading
+    REF_CHECK.clear()
+    estado = le_json(REF_ESTADO) if REF_ESTADO.exists() else {}
+    hoje = date.today().isoformat()
+    if os.environ.get("PEERS_REF_AUTO", "1") == "0":
+        REF_CHECK.update(pulada="desligada (PEERS_REF_AUTO=0)")
+    elif estado.get("checagem", {}).get("dia") == hoje:
+        REF_CHECK.update(pulada=f"já feita hoje ({estado['checagem'].get('resultado', '')})")
+    else:
+        t = threading.Thread(target=_checa_listagem, daemon=True, name="ref-checagem")
+        t.start()
+        REF_CHECK["thread"] = t
+    return estado
+
+
+def _dispara_atualizador(partes):
+    """Atualizador incremental em processo separado (nao espera); grava o delta em <cache>/ref."""
+    script = REF_DIR / "atualizar_referencia.py"
+    if not script.exists():
+        return "atualizar_referencia.py ausente"
+    REF_LOCAL.mkdir(parents=True, exist_ok=True)
+    trava = REF_LOCAL / ".atualizando"
+    if trava.exists() and time.time() - trava.stat().st_mtime < 3 * 3600:
+        return "atualizador já em andamento"
+    import subprocess
+    flags = (getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)) if os.name == "nt" else 0
+    with open(REF_LOCAL / "atualizacao.log", "ab") as saida:
+        subprocess.Popen([sys.executable, str(script), "--saida", str(REF_LOCAL), "--so", ",".join(partes)],
+                         stdout=saida, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, close_fds=True,
+                         creationflags=flags, start_new_session=os.name != "nt")
+    return "atualizador incremental disparado em segundo plano (" + ", ".join(partes) + ")"
+
+
+def ref_finaliza(ref, estado, snd_codigos, mes_cda):
+    """Mudancas desde a ultima leitura (local, sem rede) + resultado da checagem diaria. Grava o estado e devolve a
+    chave aditiva REF do payload. Nunca espera a thread: se ainda nao voltou, fica para amanha."""
+    hoje = date.today().isoformat()
+    deb, lev = ref["tabelas"].get("deb"), ref_alavancagem(ref)
+    codigos = sorted(deb.codigo.str.upper()) if deb is not None else []
+    assinatura = _ref_assinatura()
+    foto = estado.get("foto")
+    mud = estado.get("mudancas") or {}
+    if codigos and not _ref_gravando() and (foto is None or foto.get("assinatura") != assinatura):   # gravando: foto fica p/ depois
+        if foto is not None:
+            antes = set(foto.get("codigos", []))
+            novas = [c for c in codigos if c not in antes]
+            nomes = dict(zip(deb.codigo.str.upper(), deb.emissor)) if deb is not None else {}
+            alt = []
+            for cnpj, v in lev.items():
+                v0 = foto.get("lev", {}).get(cnpj)
+                if v0 is None:
+                    continue
+                if (v0[0] is None) != (v[0] is None) or (v[0] is not None and abs(v[0] - v0[0]) >= REF_LEV_MUDOU):
+                    alt.append([cnpj, v[4], v0[0], v0[1], v[0], v[1]])
+            alt.sort(key=lambda r: -abs((r[4] or 0) - (r[2] or 0)))
+            mud = {"data": hoje, "anterior": foto.get("data", ""), "novas": [[c, nomes.get(c, "")] for c in novas[:300]],
+                   "n_novas": len(novas), "n_saiu": len(antes - set(codigos)), "lev": alt[:300], "n_lev": len(alt)}
+        estado["foto"] = {"data": hoje, "assinatura": assinatura, "codigos": codigos,
+                          "lev": {c: [v[0], v[1]] for c, v in lev.items()}}
+        estado["mudancas"] = mud
+    # checagem diaria: so compara se a thread ja voltou; o delta vem de graca do que o painel ja leu (SND, indice CDA)
+    t = REF_CHECK.pop("thread", None)
+    chk = dict(estado.get("checagem") or {})
+    if t is not None:
+        if t.is_alive():
+            chk = {"dia": chk.get("dia", ""), "resultado": "checagem em andamento; resultado na próxima execução"}
+        else:
+            ant = estado.get("vistos", {})
+            # SND ativo (vencimento futuro) fora da referencia e ainda nao pedido antes (evita repetir todo dia)
+            novos_snd = sorted(set(snd_codigos) - set(codigos) - set(ant.get("snd_pedidos", []))) if codigos else []
+            partes = []
+            if novos_snd:
+                partes.append("debentures")
+            if REF_CHECK.get("ok") and ant.get("listagem") and REF_CHECK.get("sig") != ant.get("listagem"):
+                partes.append("emissores")
+            if mes_cda and ant.get("mes_cda") and mes_cda > ant["mes_cda"]:
+                partes.append("fundos")
+            if not REF_CHECK.get("ok"):
+                res = "sem rede ou fonte indisponível (" + REF_CHECK.get("erro", "") + "); referência local mantida"
+            elif partes:
+                res = f"{len(novos_snd)} debenture(s) nova(s) no SND; " if novos_snd else ""
+                res += _dispara_atualizador(partes)
+            else:
+                res = "nada novo na CVM/SND"
+            ok_ = REF_CHECK.get("ok")                       # offline: nada e marcado como visto (tenta de novo amanha)
+            estado["vistos"] = {"listagem": REF_CHECK.get("sig") if ok_ else ant.get("listagem"),
+                                "mes_cda": max(mes_cda or "", ant.get("mes_cda", "")) if ok_ else ant.get("mes_cda", ""),
+                                "snd_pedidos": sorted(set(ant.get("snd_pedidos", [])) | (set(novos_snd) if ok_ else set()))[-2000:]}
+            chk = {"dia": hoje, "resultado": res, "novas_snd": novos_snd[:50]}
+    elif REF_CHECK.get("pulada"):
+        chk = {**chk, "pulada": REF_CHECK["pulada"]}
+    if t is not None or "checagem" not in estado:
+        estado["checagem"] = {k: v for k, v in chk.items() if k != "pulada"} or {"dia": "", "resultado": ""}
+    with suppress(OSError):
+        save_json_atomic(REF_ESTADO, estado)
+    log("Referencia: " + (f"checagem {chk['pulada']}" if chk.get("pulada") else chk.get("resultado") or "sem checagem")
+        + (f"; mudancas de {mud['data']}: {mud['n_novas']} novas debentures, {mud['n_lev']} DL/EBITDA alterados" if mud else ""))
+    man = ref["manifestos"]
+    datas = {"debentures": man.get("deb", {}).get("resumo", {}).get("gerado_em", ""),
+             "emissores": man.get("fin", {}).get("gerado_em", ""), "fundos": man.get("fu", {}).get("gerado_em", ""),
+             "cotas_fundos": man.get("fu", {}).get("data_base_cotas", ""), "cda_fundos": man.get("fu", {}).get("mes_cda", "")}
+    return {"origem": ref["origem"], "datas": datas, "mudancas": mud, "checagem": chk,
+            "n": {k: len(v) for k, v in ref["tabelas"].items()}}
 
 
 # ============================== CONFIG ==============================
@@ -3200,7 +3503,7 @@ def le_ativos_monitorados():
     return sorted(set(values))
 
 
-def emissores_credito(cods, cad, snd):
+def emissores_credito(cods, cad, snd, ref_regras=None):
     candidatos = {}
     snd_ids = {}
     def adiciona(codigo, cnpj):
@@ -3222,7 +3525,8 @@ def emissores_credito(cods, cad, snd):
     if EMISSORES_CONFIRMADOS.exists():
         regras = json.loads(EMISSORES_CONFIRMADOS.read_text(encoding="utf-8"))
     else:
-        log(f"ATENCAO: {EMISSORES_CONFIRMADOS} ausente; seguindo sem emissores confirmados.")
+        log(f"ATENCAO: {EMISSORES_CONFIRMADOS} ausente; " + ("usando a referencia ref/ (SND x B3, confianca alta/media)."
+                                                             if ref_regras else "seguindo sem emissores confirmados."))
         regras = {"versao": 1, "emissores": {}}
     if not isinstance(regras, dict) or regras.get("versao") != 1 or not isinstance(regras.get("emissores"), dict):
         raise ValueError("Configuracao de emissores confirmados invalida")
@@ -3240,6 +3544,15 @@ def emissores_credito(cods, cad, snd):
         else:
             candidatos[codigo] = set()
             warnings.append(f"{codigo}: regra de emissor nao confirmada pelo SND; alavancagem excluida.")
+    if ref_regras and not EMISSORES_CONFIRMADOS.exists():       # so sem o JSON manual: o JSON continua mandando
+        partes = {p.strip().upper() for c in cods if tipo_codigo(c) not in ("sem", "conf") for p in c.split("/")}
+        n_ref = 0
+        for codigo in partes:
+            cnpj, atual = ref_regras.get(codigo), candidatos.get(codigo, set())
+            if cnpj and (not atual or (len(atual) > 1 and cnpj in atual)):
+                candidatos[codigo] = {cnpj}
+                n_ref += 1
+        log(f"  referencia: CNPJ do emissor resolvido/preenchido em {n_ref} codigos")
     for codigo in sorted(cods):
         if tipo_codigo(codigo) in ("sem", "conf"):
             continue
@@ -3278,6 +3591,8 @@ def aplica_regras_credito(credito, cad):
 
 def monta(base):
     FONTES_AVISOS.clear()
+    estado_ref = ref_inicia_checagem()                 # thread: 1 GET curto, no maximo 1x por dia; nunca espera
+    referencia = le_referencia()
     classificacoes_usuario = le_classificacao_usuario()
     monitorados = le_ativos_monitorados()
     log("Peers: coletando carteiras CVM/SND...")
@@ -3325,6 +3640,7 @@ def monta(base):
     cad = cadastro(reais, base)
     irmaos_cnpj(cad, reais, base)
     harmoniza(cad)
+    aplica_referencia_classificacao(cad, cods, referencia)    # so preenche vazios; o JSON do usuario vem depois e manda
     aplica_classificacao_usuario(cad, cods, classificacoes_usuario)
     codigos_credito = set(cods) | set(monitorados)
     nomes_credito = nomes_emissores(cad, codigos_credito)
@@ -3335,7 +3651,8 @@ def monta(base):
     ref = sql_data(dmkt) if dmkt is not None else sql_data(base)
     mercado_view(atuais, base, mk, ref)
     mercado_emissao(atuais, mk, cad, base)
-    emissores, avisos_credito = emissores_credito(codigos_credito, cad, cadastro_snd())
+    snd = cadastro_snd()
+    emissores, avisos_credito = emissores_credito(codigos_credito, cad, snd, ref_emissores(referencia))
     credito = le_alavancagem_emissores(set(emissores.values()), base)
     credito["assets"] = emissores
     aplica_regras_credito(credito, cad)
@@ -3419,6 +3736,14 @@ def monta(base):
         "NQ": {fidx[n]: v for n, v in cotas_nossas.items() if n in fidx},
         "PU_NA": {fidx[n]: [rnd(na.get(m, {}).get(n), 4) for m in MS] for n in nomes_p if n in fidx},
     }
+    # v6 (aditivas): risco por emissor/fundo pela referencia publica e estado da referencia
+    cnpjs_fundos = [identidade_peers[n] for n in nomes_p] + [m[1] for nome in merc.fundos
+                                                            if (m := re.search(r"\[([\d./\-]+)\]\s*$", nome))]
+    extras["RK"] = payload_risco(referencia, cods, cnpjs_fundos, credito)
+    hoje = date.today().isoformat()
+    pub = le_json(CACHE_CVM / "indice_cda.json").get("publications") or {}
+    ativos_snd = set(snd.codigo[snd.venc.fillna("") >= hoje].str.strip().str.upper())
+    extras["REF"] = ref_finaliza(referencia, estado_ref, ativos_snd, f"{max(pub)[:4]}-{max(pub)[4:]}" if pub else "")
     Q = {"val": val, "meses": []}
     if len(meses_sheet):
         Q["meses"] = [[txt(r.iloc[0])[:7]] + [rnd(num(x), 2) if i < 3 else txt(x) for i, x in enumerate(r.iloc[1:5])]
@@ -4271,7 +4596,7 @@ function vsCDI(ret,d0,d1){const a=cdiAt(d0),b=cdiAt(d1);if(!a||!b||!ok(ret)||d0<
   return{cdi,pc:cdi>0?ret/cdi*100:null,mais:n>=15?(((1+ret/100)/(1+cdi/100))**(252/n)-1)*100:null}}   // CDI+ a.a. só com ≥ ~1 mês
 function bookAte(f,end){for(let k=NM-1;k>=0;k--){if(MF[k]>end)continue;const h=hP(f.i,k);if(h)return h}return null}
 function lastQ(q,end){let r=null;for(const x of q||[])if(x[0]<=end&&Number.isFinite(x[1])&&x[1]>0&&(!r||x[0]>r[0]))r=x;return r}
-function tabDes(){EQW=null;if(S.u=="mercado")return sec("d-eq","01","Desempenho","",`<p class="empty">Desempenho existe só para peers: as cotas do mercado inteiro não são coletadas. Escolha “Peers do fundo”, “Peers gerais” ou um grupo de peers.</p>`);
+function tabDes(){EQW=null;if(S.u=="mercado")return sec("d-eq","01","Desempenho","",`<p class="empty">Desempenho por cota existe só para peers: as cotas diárias do mercado inteiro não são coletadas. Escolha “Peers do fundo”, “Peers gerais” ou um grupo de peers. Retorno × risco abaixo usa os retornos da referência ref/.</p>`)+secRisco("02");
   const E=D.EQ;if(!E)return sec("d-eq","01","Desempenho","",'<p class="empty">Arquivo sem cotas; gere novamente.</p>');
   const end=S.eqE&&S.eqE>=E.start&&S.eqE<=E.end?S.eqE:E.end;let start=S.eqJ?iniEq(S.eqJ,end,E.start):S.eqS||E.start;if(start<E.start)start=E.start;EQW=[start,end];
   const ctl=`<div class="ctl"><b>Janela</b> ${tg("data-eqj",S.eqJ,EQJ.map(j=>[j,j=="YTD"?"No ano":j]))} <span>de <input type="date" id="eqs" min="${E.start}" max="${E.end}" value="${start}"> até <input type="date" id="eqe" min="${E.start}" max="${E.end}" value="${end}"></span>
@@ -4323,7 +4648,107 @@ function tabDes(){EQW=null;if(S.u=="mercado")return sec("d-eq","01","Desempenho"
   const s2=sec("d-disp","02","Fontes e disponibilidade",`<b>${conf}</b> FICs confirmados no cadastro de ${U.length} ${PE(1)} selecionados${bad.length?`; <b>${bad.length}</b> cotas inválidas excluídas`:""}${off.length?`; <b>${off.length}</b> meses offline`:""}.`,
     card("Disponibilidade dos indicadores",tav.html,{tb:tav.id,info:"Disponibilidade = Σ % PL com o indicador válido / total positivo do book (todos ou só estressados); % códigos conta tickers distintos. Sem estressados = —, não 0% nem 100%. Indicadores vigentes na data base; prazo até o vencimento não substitui duration."})+
     (bad.length?card("Cotas inválidas",tbad.html,{tb:tbad.id}):"")+[...(E.warnings||[]),...off.map(s=>`Cotas ${s.month}: offline, snapshot de ${s.checked_at}; atualização não confirmada.`)].map(w=>`<p class="foot">⚠ ${esc(w)}</p>`).join(""),"");
-  return s1+s2}
+  return s1+s2+secRisco("03")}
+// ================= RISCO DA CARTEIRA (v6) =================
+// DL/EBITDA do emissor: o do painel (CVM DFP/ITR calculado aqui); sem ele, o da referência pública ref/ (mesma fórmula, CVM).
+// Retorno: cota CVM do arquivo (peers e nossos, mesma janela do Desempenho); fundos sem cota no arquivo (mercado) = ref/ (CVM INF_DIARIO).
+const RK=D.RK||{lev:{},ac:{},fr:{},fu:{},dt:""};
+const cnpjOf=a=>CR.assets?.[a.c]||RK.ac?.[a.c]||"";
+function levInfo(a){const v=levOf(a);if(ok(v))return{v,src:"painel"};const r=RK.lev?.[cnpjOf(a)];if(!r)return{v:null,src:""};return{v:ok(r[0])?r[0]:null,src:"ref",neg:/EBITDA negativo/.test(r[5]||""),per:r[1]}}
+const RKD={l1:3,l2:4,sp:"",met:"lev",j:"12M"};S.rk={...RKD,...(LS("rk")||{})};
+const RKM=()=>[["lev","DL/EBITDA pond. (x)",xx],["p3",`% PL com DL/EBITDA > ${br(S.rk.l1,1)}x`,v=>pc(v)],["p4",`% PL com DL/EBITDA > ${br(S.rk.l2,1)}x`,v=>pc(v)],["phs","% PL em spread alto",v=>pc(v)],
+  ["pnf","% PL sem demonstrações",v=>pc(v)],["pst","% PL em monitorados",v=>pc(v)],["t5","Top 5 emissores (% book)",v=>pc(v,1)],["du","Duration (anos)",v=>br(v,2)],["sp","Spread (CDI+ % a.a.)",v=>br(v,2)]];
+const nid=a=>/^\(?confidencial|^sem codigo/i.test(a.c);
+// corte de spread alto: valor digitado (CDI+ % a.a.) ou P90 dos papéis carregados pelo universo e por nós na foto
+function spCut(s){const x=parseFloat(String(S.rk.sp??"").replace(",","."));if(isFinite(x))return{v:x,t:"CDI+ "+br(x,2)+" (digitado)"};
+  const V=new Set();s.val.forEach(y=>y.h.L.forEach(([ai,p])=>{if(p>0)V.add(ai)}));(s.ref?.L||[]).forEach(([ai])=>V.add(ai));
+  const q=qs([...V].map(ai=>spU(A[ai])).filter(ok).sort((a,b)=>a-b),.9);return{v:q,t:ok(q)?"P90 dos papéis carregados = CDI+ "+br(q,2):"sem spreads"}}
+// risco de um papel: pontos (ordenação) e motivo
+function rA(a,sc){const li=levInfo(a),sp=spU(a),st=isSt(a),hi=li.neg||ok(li.v)&&li.v>S.rk.l2,md=!hi&&ok(li.v)&&li.v>S.rk.l1,hs=ok(sp)&&ok(sc)&&sp>sc,w=[];
+  if(st)w.push("monitorado");if(li.neg)w.push("EBITDA negativo");else if(hi)w.push(`DL/EBITDA > ${br(S.rk.l2,1)}x`);else if(md)w.push(`DL/EBITDA > ${br(S.rk.l1,1)}x`);if(hs)w.push("spread alto");
+  return{pt:(st?8:0)+(hi?4:md?2:0)+(hs?3:0),why:w.join(" · "),lev:li.v,ls:li.src,neg:!!li.neg}}
+// métricas de risco de um book (% PL, só posições compradas)
+function riskOf(L,sc){const o={tot:0,lev:null,p3:0,p4:0,phs:0,pnf:0,pst:0,t5:null,du:null,sp:null,levc:null};let lw=0,ll=0,dw=0,dd=0,sw=0,ss=0;const E=new Map();
+  for(const [ai,p] of L){if(!(p>0))continue;const a=A[ai],li=levInfo(a),sp=spU(a),du=duU(a);o.tot+=p;
+    if(ok(li.v)){lw+=p;ll+=p*li.v;if(li.v>S.rk.l1)o.p3+=p;if(li.v>S.rk.l2)o.p4+=p}else if(li.neg){o.p3+=p;o.p4+=p}else if(!nid(a))o.pnf+=p;
+    if(ok(sp)){sw+=p;ss+=p*sp;if(ok(sc)&&sp>sc)o.phs+=p}if(ok(du)){dw+=p;dd+=p*du}if(isSt(a))o.pst+=p;
+    const k=cnpjOf(a)||"g:"+a.g;E.set(k,(E.get(k)||0)+p)}
+  const es=[...E.values()].sort((x,y)=>y-x);Object.assign(o,{lev:lw?ll/lw:null,du:dw?dd/dw:null,sp:sw?ss/sw:null,t5:o.tot>0?sum(es.slice(0,5))/o.tot*100:null,levc:o.tot>0?lw/o.tot*100:null});return o}
+function rPos(L,sc){return[...aggOf(L,KF.ativo)].filter(([,p])=>p>0).map(([ai,p])=>{const a=A[ai],r=rA(a,sc);return{ai,nome:a.l,g:a.g,iss:CR.issuerNames?.[a.c]||"",p,sp:a.sp,du:a.du,...r}}).filter(r=>r.pt>0).sort((a,b)=>b.pt-a.pt||b.p-a.p)}
+// retorno por janela: cota do arquivo quando cobre a janela inteira; senão ref/ (só fundos que não são nossos)
+const RJ={"3M":1,"6M":2,"12M":3};
+function retF(f,j){const E=D.EQ,q=f.t=="n"?NQ[f.i]?.quotes:E?.status?.[f.c]=="FIC"?E?.quotes?.[f.c]:null;
+  if(E&&q?.length){const st=iniEq(j,E.end,"0000-01-01");if(st>=addD(E.start,-10)){const r=serieCotas(q,st<E.start?E.start:st,E.end);if(r&&!r.invalid&&r.first<=addD(st,10)&&r.last>=addD(E.end,-10))return{v:r.ret,src:"cota "+dBR(r.last)}}}
+  const x=f.t=="n"?null:RK.fr?.[f.c];return x&&ok(x[RJ[j]])?{v:x[RJ[j]],src:"ref "+dBR(RK.dt),salto:x[7]}:{v:null,src:""}}
+function riskRows(s,sc){const R=(x,nos)=>{const o=riskOf(x.h.L,sc),r=retF(x.f,S.rk.j),u=RK.fu?.[x.f.c];return{f:x.f,nos,n:nmC(x.f),ges:u?.[1]||"",ret:r.v,rsrc:r.src,salto:!!r.salto,
+    r3:retF(x.f,"3M").v,r6:retF(x.f,"6M").v,r12:retF(x.f,"12M").v,L:x.h.L,...o}};
+  return s.val.map(x=>R(x,0)).concat(s.per.map(x=>R(x,1)))}
+const rkCtl=()=>`<div class="ctl"><b>Retorno</b> ${tg("data-rkj",S.rk.j,[["3M","3M"],["6M","6M"],["12M","12M"]])} <b style="margin-left:8px">Risco no eixo</b> <select class="sel" data-rk="met">${RKM().map(([k,l])=>`<option value="${k}" ${S.rk.met==k?"selected":""}>${esc(l)}</option>`).join("")}</select>
+  <span>DL/EBITDA acima de <input type="text" data-rk="l1" value="${br(S.rk.l1,1)}" size="3" title="Limite 1 (x)"> e <input type="text" data-rk="l2" value="${br(S.rk.l2,1)}" size="3" title="Limite 2 (x)"> x</span>
+  <span>spread alto acima de <input type="text" data-rk="sp" value="${esc(S.rk.sp??"")}" placeholder="P90" size="5" title="CDI+ % a.a.; vazio = P90 dos papéis carregados"></span><span class="btn sm" data-rkrst title="Limites e eixo padrão">padrão</span></div>`;
+const quad=(rows,met)=>{const px=rows.filter(r=>!r.nos&&ok(r.ret)&&ok(r[met]));return{x:qs(px.map(r=>r[met]).sort((a,b)=>a-b),.5),y:qs(px.map(r=>r.ret).sort((a,b)=>a-b),.5),n:px.length}};
+function secRisco(num){const s=snap(S.m),rng=baseTxt(s),sc=spCut(s),rows=riskRows(s,sc.v),met=S.rk.met,M=RKM().find(x=>x[0]==met)||RKM()[0],lab=M[1],j=S.rk.j;
+  const Q=quad(rows,met),P=rows.filter(r=>!r.nos),rt=P.map(r=>r.ret).filter(ok).sort((a,b)=>a-b),p75=qs(rt,.75);
+  rows.forEach(r=>{r.q=ok(r.ret)&&ok(r[met])&&ok(Q.x)&&ok(Q.y)?(r.ret>=Q.y?"alto retorno":"baixo retorno")+" · "+(r[met]>Q.x?"alto risco":"baixo risco"):"";r.pct=ok(r.ret)&&rt.length>1?Math.round(rt.filter(v=>v<r.ret).length/(rt.length-1)*100):null});
+  const g=el=>{const pp=rows.filter(r=>ok(r.ret)&&ok(r[met])),px=pp.filter(r=>!r.nos),pn=pp.filter(r=>r.nos);
+    const tr=[{type:"scatter",mode:"markers",name:PE(),x:px.map(r=>r[met]),y:px.map(r=>r.ret),customdata:px.map(r=>"p"+r.f.i),hovertext:px.map(r=>r.n+(r.ges?" · "+r.ges:"")+(r.salto?" · salto de cota":"")),
+      hovertemplate:"%{hovertext}<br>"+esc(lab)+": %{x:.2f} · retorno "+j+" %{y:.2f}%<extra></extra>",marker:{size:9,color:css("--peer"),opacity:.8,line:{width:.6,color:css("--card")}}},
+      {type:"scatter",mode:"markers+text",name:"Nossos",x:pn.map(r=>r[met]),y:pn.map(r=>r.ret),text:pn.map(r=>r.n),textposition:"top center",textfont:{size:10.5,color:css("--tx")},customdata:pn.map(r=>"p"+r.f.i),hovertext:pn.map(r=>r.n),
+      hovertemplate:"%{hovertext}<br>"+esc(lab)+": %{x:.2f} · retorno "+j+" %{y:.2f}%<extra></extra>",marker:{size:13,color:css("--lar"),line:{width:1.5,color:css("--navyl")}}}];
+    const mu=css("--mu"),sh=ok(Q.x)&&ok(Q.y)?[{type:"line",xref:"x",yref:"paper",x0:Q.x,x1:Q.x,y0:0,y1:1,line:{color:mu,width:1,dash:"dot"}},{type:"line",xref:"paper",yref:"y",x0:0,x1:1,y0:Q.y,y1:Q.y,line:{color:mu,width:1,dash:"dot"}}]:[];
+    const an=sh.length?[[1,1,"right","top","alto retorno · alto risco"],[0,1,"left","top","alto retorno · baixo risco"],[1,0,"right","bottom","baixo retorno · alto risco"],[0,0,"left","bottom","baixo retorno · baixo risco"]]
+      .map(([x,y,xa,ya,t])=>({xref:"paper",yref:"paper",x,y,xanchor:xa,yanchor:ya,text:t,showarrow:false,font:{size:10,color:mu}})):[];
+    plot(el,tr,{hovermode:"closest",xaxis:{title:{text:lab},showgrid:true,gridcolor:css("--line"),zeroline:false},yaxis:{title:{text:"Retorno "+j+" (%)"}},shapes:sh,annotations:an,legend:{y:-0.2},_click:c=>openD("p",+String(c).slice(1))})};
+  // fundos de alto retorno (≥ P75 dos fundos do universo) com papéis arriscados
+  const hr=ok(p75)?P.filter(r=>ok(r.ret)&&r.ret>=p75&&(r.p3>1e-9||r.phs>1e-9||r.pst>1e-9)).map(r=>{const rp=rPos(r.L,sc.v);return{...r,rp:rp.slice(0,3).map(x=>`${x.nome.split(" ")[0]} ${pc(x.p)}`).join(", "),rpt:rp.slice(0,8).map(x=>`${x.nome}: ${pc(x.p)} (${x.why})`).join("\n"),nrp:rp.length}}).sort((a,b)=>b.ret-a.ret):[];
+  const th=tabela([{k:"n",t:"Fundo",l:1,f:(v,r)=>fL(r.f)},{k:"ret",t:"Retorno "+j,u:"(%)",f:v=>pc(v)},{k:"pct",t:"Percentil",f:v=>ok(v)?br(v,0):"—"},{k:"p4",t:`DL/EBITDA > ${br(S.rk.l2,1)}x`,u:"(% PL)",f:v=>pc(v)},{k:"phs",t:"Spread alto",u:"(% PL)",f:v=>pc(v)},{k:"pst",t:"Monitorados",u:"(% PL)",f:v=>pc(v)},
+    {k:"rp",t:"Papéis arriscados",l:1,f:(v,r)=>`<span title="${esc(r.rpt)}">${esc(v)}${r.nrp>3?` <small class="mu">+${r.nrp-3}</small>`:""}</span>`,csv:(v,r)=>r.rpt.replace(/\n/g," | ")}],hr,{name:"alto_retorno_papeis_arriscados",max:S.n.rkh??10});
+  const tr_=tabela([{k:"n",t:"Fundo",l:1,f:(v,r)=>(r.nos?'<span class="dot" title="nosso"></span> ':"")+fL(r.f)},{k:"ges",t:"Gestor",l:1,f:v=>v?`<span title="${esc(v)}">${esc(v.length>22?v.slice(0,21)+"…":v)}</span>`:"—"},
+    {k:"r3",t:"3M",u:"(%)",f:v=>pc(v)},{k:"r6",t:"6M",u:"(%)",f:v=>pc(v)},{k:"r12",t:"12M",u:"(%)",f:v=>pc(v)},{k:"tot",t:"Debêntures",u:"(% PL)",f:v=>pc(v)},{k:"lev",t:"DL/EBITDA",u:"(x, pond.)",f:xx},
+    {k:"p3",t:`> ${br(S.rk.l1,1)}x`,u:"(% PL)",f:v=>pc(v)},{k:"p4",t:`> ${br(S.rk.l2,1)}x`,u:"(% PL)",f:v=>pc(v)},{k:"phs",t:"Spread alto",u:"(% PL)",f:v=>pc(v)},{k:"pnf",t:"Sem demonstr.",u:"(% PL)",f:v=>pc(v),tip:"Emissor sem DL/EBITDA no painel nem na referência (SPE, securitizadora, emissor fechado); confidencial e sem código não entram"},
+    {k:"pst",t:"Monitorados",u:"(% PL)",f:v=>pc(v)},{k:"t5",t:"Top 5 emissores",u:"(% book)",f:v=>pc(v,1)},{k:"du",t:"Duration",u:"(anos)",f:v=>br(v,2)},{k:"q",t:"Quadrante",l:1,f:v=>v?esc(v):"—"},{k:"rsrc",t:"Fonte retorno",l:1,f:(v,r)=>esc(v||"—")+(r.salto?' <span class="warn" title="Cota com salto > 5% em 24M (amortização, evento de crédito ou fundo fechado): retorno da cota não é o do cotista">salto</span>':"")}],
+    rows.slice().sort((a,b)=>(b.nos||0)-(a.nos||0)||(b.ret??-1e9)-(a.ret??-1e9)),{name:"risco_carteira",max:S.n.rk??15});
+  const nr=rows.filter(r=>!r.nos&&ok(r.ret)).length,nrs=rows.filter(r=>!r.nos&&/^ref/.test(r.rsrc)).length,n1=rows.find(r=>r.nos&&ok(r[met]));
+  const take=`${P.length} ${PE(1)} válidos em ${mL(S.m)}, ${nr} com retorno ${j}${nrs?` (${nrs} pela referência ref/)`:""}; spread alto = ${esc(sc.t)}.`+(n1?` <b>${esc(n1.n)}</b>: ${esc(lab)} <b>${M[2](n1[met])}</b> vs mediana dos ${PE(1)} <b>${M[2](Q.x)}</b>.`:"")+(hr.length?` <b>${hr.length}</b> fundo(s) no quartil de cima de retorno carregam papéis arriscados.`:"");
+  return sec("d-risco",num,"Retorno × risco da carteira",take,rkCtl()+`<div class="g2 eq">${card("Retorno "+j+" × "+esc(lab),chart(g,360),{info:"Cada ponto é um fundo do universo selecionado (cinza) ou nosso (laranja). Linhas pontilhadas = medianas dos "+PE(1)+"; os quadrantes são relativos a elas. Clique no ponto: gaveta do fundo com as posições mais arriscadas. Risco pela última carteira CVM do mês escolhido (nossos: SQL na data); indicadores de crédito e spread da data base."})}`+
+    card("Fundos de alto retorno com papéis arriscados",th.html,{tb:th.id,info:`Retorno ${j} ≥ P75 dos ${PE(1)} (${ok(p75)?pc(p75):"—"}) e alguma posição com DL/EBITDA > ${br(S.rk.l1,1)}x (ou EBITDA negativo), spread alto ou ativo monitorado. Papéis: os 3 mais arriscados (hover: até 8, com o motivo).`})+`</div>`+
+    card("Risco da carteira por fundo",tr_.html,{tb:tr_.id,info:"% PL somados só sobre debêntures compradas (look-through CVM). DL/EBITDA ponderado por % PL entre os papéis com indicador (painel; sem ele, referência CVM ref/). EBITDA negativo conta nos dois limites. Top 5 emissores = maiores CNPJs emissores / book de debêntures. Retorno: cota CVM do arquivo quando cobre a janela; senão a referência ref/ (INF_DIARIO, data na coluna)."}),rng)}
+// por papel: quem carrega (Crédito e monitorados)
+function secCarrega(num){const s=snap(S.m),rng=baseTxt(s),sc=spCut(s),B=new Map(),RF=s.ref?aggOf(s.ref.L,KF.ativo):new Map(),RT=new Map();
+  s.val.forEach(x=>{aggOf(x.h.L,KF.ativo).forEach((p,ai)=>{if(!(p>0))return;const b=B.get(ai)||B.set(ai,[]).get(ai);if(!RT.has(x.f.i))RT.set(x.f.i,retF(x.f,"12M").v);b.push({f:x.f,p,fin:x.h.pl>0?p/100*x.h.pl/1e6:null,r:RT.get(x.f.i)})})});
+  const ids=new Set([...B.keys(),...RF.keys()]);const rows=[...ids].map(ai=>{const a=A[ai],r=rA(a,sc.v);if(!(r.pt>0))return null;const H=(B.get(ai)||[]).sort((x,y)=>y.p-x.p),rr=H.map(h=>h.r).filter(ok).sort((x,y)=>x-y);
+    return{ai,c:a.c,g:a.g,iss:CR.issuerNames?.[a.c]||"",lev:r.lev,ls:r.ls,neg:r.neg,sp:a.sp,du:a.du,why:r.why,pt:r.pt,nh:H.length,fin:H.some(h=>ok(h.fin))?sum(H,h=>h.fin):null,pm:H.length?mean(H.map(h=>h.p)):null,rmd:qs(rr,.5),nos:RF.get(ai)||0,
+      top:H.slice(0,3).map(h=>`${nmC(h.f)} ${pc(h.p)}${ok(h.r)?" · 12M "+pc(h.r):""}`).join(" | "),tt:H.slice(0,15).map(h=>`${nmC(h.f)}: ${pc(h.p)} PL${ok(h.fin)?", R$ "+br(h.fin,1)+" mm":""}${ok(h.r)?", 12M "+pc(h.r):""}`).join("\n")}}).filter(Boolean).sort((a,b)=>b.pt-a.pt||(b.fin??0)-(a.fin??0));
+  const t=tabela([{k:"c",t:"Papel",l:1,f:(v,r)=>aL(r.ai)},{k:"g",t:"Grupo",l:1,f:v=>gL(v)},{k:"why",t:"Por quê",l:1,f:v=>`<span class="warn">${esc(v)}</span>`},{k:"lev",t:"DL/EBITDA",u:"(x)",f:(v,r)=>r.neg?'<span class="warn">neg.</span>':xx(v)+(r.ls=="ref"?' <small class="mu" title="Referência pública ref/ (CVM)">ref</small>':"")},
+    {k:"sp",t:"Spread",u:"(CDI+)",f:fSp},{k:"du",t:"Duration",u:"(anos)",f:fDu},{k:"nh",t:"# "+PE(1)},{k:"fin",t:"Total",u:"(R$ mm)",f:v=>br(v,1)},{k:"pm",t:"Média detentores",u:"(% PL)",f:v=>pc(v)},{k:"rmd",t:"Retorno 12M",u:"(mediana detent., %)",f:v=>pc(v)},
+    {k:"top",t:"Quem carrega",l:1,f:(v,r)=>`<span title="${esc(r.tt)}">${esc(v||"—")}</span>`,csv:(v,r)=>r.tt.replace(/\n/g," | ")},{k:"nos",t:"Nós",u:"(% PL)",f:v=>v>1e-9?'<span class="dot"></span> '+pc(v):"—"}],rows,{name:"quem_carrega_arriscados",max:S.n.rkc??15});
+  return sec("k-carrega",num,"Papéis arriscados: quem carrega",`<b>${rows.length}</b> papéis com DL/EBITDA > ${br(S.rk.l1,1)}x (ou EBITDA negativo), spread alto (${esc(sc.t)}) ou monitorados, nas carteiras de ${PE(1)} válidos em ${mL(S.m)} ou na nossa. Limites editáveis em Desempenho.`,
+    card("Por papel",t.html,{tb:t.id,info:"Ordem: monitorado, DL/EBITDA acima do limite 2, spread alto, limite 1; depois o total em R$. Quem carrega: 3 maiores posições em % PL (hover: até 15, com R$ e retorno 12M). Clique no papel: gaveta com todos os detentores."}),rng)}
+// gaveta do fundo: posições mais arriscadas
+function rkDr(L){const s=snap(S.m),sc=spCut(s),o=riskOf(L,sc.v),rp=rPos(L,sc.v);if(!o.tot)return"";
+  const t=tabela([{k:"nome",t:"Papel",l:1,f:(v,y)=>aL(y.ai)},{k:"why",t:"Por quê",l:1,f:v=>`<span class="warn">${esc(v)}</span>`},{k:"p",t:"Posição",u:"(% PL)",f:v=>pc(v)},{k:"lev",t:"DL/EBITDA",u:"(x)",f:(v,r)=>r.neg?"neg.":xx(v)+(r.ls=="ref"?" <small class=\"mu\">ref</small>":"")},{k:"sp",t:"Spread",u:"(CDI+)",f:fSp},{k:"du",t:"Duration",u:"(anos)",f:fDu}],rp,{name:"posicoes_arriscadas",max:10});
+  return ds("Posições mais arriscadas",`<div class="kpis">${kpS("DL/EBITDA pond. c/ ref",xx(o.lev),pc(o.levc)+" do book com indicador",1)}${kpS(`> ${br(S.rk.l2,1)}x`,pc(o.p4),`> ${br(S.rk.l1,1)}x: ${pc(o.p3)} PL`)}${kpS("Spread alto",pc(o.phs),esc(sc.t))}${kpS("Sem demonstr.",pc(o.pnf),"% PL")}${kpS("Top 5 emissores",pc(o.t5,1),"% book")}</div>`+
+    (rp.length?t.html:'<p class="empty">Nenhuma posição acima dos limites.</p>'))}
+// Dados e método: referência pública
+function secRef(num){const R=D.REF;if(!R)return sec("x-ref",num,"Referência pública (ref/)","",'<p class="empty">Arquivo gerado sem a pasta ref/: visões de risco usam só o DL/EBITDA do painel.</p>',"");
+  const m=R.mudancas||{},c=R.checagem||{},dts=Object.values(R.origem||{}).map(x=>String(x).split(" ")[1]).filter(Boolean).sort(),dt=dts.at(-1)||"";
+  const take=`Referência: atualizada em <b>${dBR(dt)}</b> · mudanças desde a última${m.data?` (lidas em ${dBR(m.data)})`:""}: <b>${m.n_novas||0}</b> novas debêntures, <b>${m.n_lev||0}</b> DL/EBITDA alterados.`;
+  const tl=tabela([{k:"n",t:"Emissor",l:1},{k:"c",t:"CNPJ",l:1},{k:"a",t:"Antes",u:"(x)",f:(v,r)=>xx(v)+` <span class="mu">${esc(r.pa||"")}</span>`},{k:"b",t:"Agora",u:"(x)",f:(v,r)=>xx(v)+` <span class="mu">${esc(r.pb||"")}</span>`},{k:"d",t:"Δ",u:"(x)",f:v=>ok(v)?sg(v,2):"—"}],
+    (m.lev||[]).map(([c_,n,a,pa,b,pb])=>({n,c:cnpjF(c_),a,pa,b,pb,d:ok(a)&&ok(b)?b-a:null})),{name:"ref_dl_ebitda_alterados",max:10});
+  const tn=tabela([{k:"c",t:"Debênture",l:1,f:v=>AC.has(v)?aL(AC.get(v).i):esc(v)},{k:"e",t:"Emissor",l:1}],(m.novas||[]).map(([c_,e])=>({c:c_,e})),{name:"ref_novas_debentures",max:10});
+  const s=snap(S.m),T={p:0,r:0,x:0};s.val.forEach(x=>x.h.L.forEach(([ai,p])=>{if(!(p>0))return;const a=A[ai],li=levInfo(a);if(li.src=="painel")T.p+=p;else if(ok(li.v)||li.neg)T.r+=p;else T.x+=p}));const tt=T.p+T.r+T.x;
+  const li=[[c.dia?dBR(c.dia):"—","checagem diária: "+(c.resultado||c.pulada||"—")+" (no máximo 1 por dia, em segundo plano; sem rede pula e mantém a referência)"],
+    ...Object.entries(R.origem||{}).map(([k,v])=>[esc(v),k]),
+    [tt?pc(T.p/tt*100,0)+" · "+pc(T.r/tt*100,0)+" · "+pc(T.x/tt*100,0):"—",`do book dos ${PE(1)} válidos em ${mL(S.m)} com DL/EBITDA do painel · só da referência · sem indicador`],
+    [RK.dt?dBR(RK.dt):"—","data das cotas da referência (retorno dos fundos sem cota no arquivo)"]];
+  return sec("x-ref",num,"Referência pública (ref/)",take,`<ul class="lst">${li.map(([n,t])=>`<li><span class="n" style="min-width:130px;text-align:left">${n}</span><span>${esc(t)}</span></li>`).join("")}</ul>`+
+    `<div class="g2 eq" style="margin-top:16px">${card("DL/EBITDA alterados",tl.html,{tb:tl.id,info:`Emissores cujo DL/EBITDA mudou ≥ 0,1x (ou passou a ter/deixou de ter) desde a leitura anterior da referência${m.anterior?" ("+dBR(m.anterior)+")":""}.`})}${card("Novas debêntures",tn.html,{tb:tn.id,info:"Códigos que entraram na referência desde a leitura anterior (SND)."})}</div>`+
+    `<p class="foot">Pasta ref/ ao lado do script (SND, B3, CVM, ANBIMA públicos; regras em ref/REGRAS_*.md). Atualizar: python ref/atualizar_referencia.py (incremental) ou --full. A checagem diária grava o delta em cache/ref, nunca no repo.</p>`,"")}
+document.addEventListener("click",e=>{const t=e.target.closest("[data-rkj],[data-rkrst]");if(!t)return;if(t.dataset.rkj){S.rk.j=t.dataset.rkj;LS("rk",S.rk)}else{S.rk={...RKD};LS("rk",null)}go()});
+document.addEventListener("change",e=>{const t=e.target;if(!t.matches?.("[data-rk]"))return;const k=t.dataset.rk;let v=t.value;
+  if(k=="l1"||k=="l2"){v=parseFloat(String(v).replace(",","."));if(!isFinite(v)||v<0){t.value=br(S.rk[k],1);return}}
+  if(k=="sp"&&String(v).trim()&&!isFinite(parseFloat(String(v).replace(",",".")))){t.value=S.rk.sp||"";return}
+  S.rk[k]=v;if(S.rk.l2<S.rk.l1)[S.rk.l1,S.rk.l2]=[S.rk.l2,S.rk.l1];LS("rk",S.rk);go()});
 // ================= 5 · CRÉDITO E MONITORADOS =================
 // por CNPJ emissor; respeita os filtros; sem filtro inclui códigos monitorados sem carteira
 function qualidadeEmissores(scope,missing){const G=new Map(),W=S.watch,assets=new Map(A.filter(okA).map(a=>[a.c,a]));if(!fOn())W.forEach(c=>{if(!assets.has(c))assets.set(c,{c,g:""})});
@@ -4371,7 +4796,7 @@ function tabCred(){const s=snap(S.m),rng=baseTxt(s);
     ctl+card("Ativos e emissores",tA.html,{tb:tA.id,info:"Contagem por ticker, sem duplicar por fundo detentor; inclui códigos monitorados sem posição. Indicadores atuais (data base); não são o retorno histórico destes ativos."})+
     card("Quem detém cada ativo exibido",tH.html,{tb:tH.id,info:"Carteiras dos "+PE(1)+" válidos em "+mL(S.m)+" (inclusive fora do Top 10 de Desempenho). Book = % do book positivo de debêntures do fundo."})+
     (fora.length?`<p class="foot">⚠ Ativos fora das carteiras carregadas: ${esc(fora.join(", "))}.</p>`:"")+lista,rng);
-  return s1+s2}
+  return s1+s2+secCarrega("03")}
 // ================= 6 · DADOS E MÉTODO =================
 function tabDados(){const s=snap(S.m),rng=baseTxt(s),mm=S.m<0?NM-1:S.m;
   // 01 notas: avisos por ativo com R$ nos nossos e no universo
@@ -4428,7 +4853,7 @@ function tabDados(){const s=snap(S.m),rng=baseTxt(s),mm=S.m<0?NM-1:S.m;
   const wr=[...(CR.warnings||[]),...(D.EQ?.warnings||[]),...Object.values(D.FONTES||{}).map(f=>f?.warning).filter(Boolean),D.MU?.warning].filter(Boolean);
   const s6=sec("x-fon","06","Fontes e avisos",`Gerado em ${esc(D.gerado||"—")}; marcação ANBIMA de ${dBR(D.dmkt)}; nossos ${dBR(DT[0])}–${dBR(DT[ND-1])}; CVM ${mBR(MS[0])}–${mBR(MS[NM-1])}.`,
     `<ul class="lst">${wr.map(w=>`<li><span class="flag">⚠</span><span>${esc(String(w).replace(/\s*\(cache [^)]*\)/g,""))}</span></li>`).join("")||"<li>Sem avisos.</li>"}</ul>`,"");
-  return s1+s2+s3+s4+s5+s6}
+  return s1+s2+s3+s4+s5+s6+secRef("07")}
 // ================= GAVETA (papel, grupo, fundo) =================
 const DR={on:false,type:null,key:null,list:[],stack:[]};
 function openD(t,k,list){if(k==null||(t=="a"&&!A[k])||(t=="p"&&!F[k])||(t=="g"&&!GR.has(k)))return;if(DR.on&&(DR.type!=t||DR.key!=k))DR.stack.push({type:DR.type,key:DR.key});if(!DR.on)DR.stack=[];if(list)DR.list=list;DR.type=t;DR.key=k;DR.on=true;drawer()}
@@ -4502,7 +4927,7 @@ function drP(fi){const f=F[fi],s=snap(S.m,{raw:1}),nos=f.t=="n",x=nos?hN(fi,s.d)
   let ret="";const q=nos?NQ[fi]?.quotes:E?.quotes?.[f.c];if(q&&q.length){const J=["1M","3M","6M","12M","YTD"],rr=J.map(j=>serieCotas(q,iniEq(j,E.end,E.start),E.end)),c12=serieCotas(q,iniEq("12M",E.end,E.start),E.end);
     const gq=el=>plot(el,c12?[{type:"scatter",mode:"lines",name:nmC(f),x:c12.curve.map(v=>v[0]),y:c12.curve.map(v=>v[1]),line:{width:2,color:css("--navyl")},hovertemplate:"%{y:.2f}<extra></extra>"}]:[],{yaxis:{title:{text:"Cota (base 100)"}},showlegend:false});
     ret=ds("Retorno por cota (CVM)",`<div class="kpis">${J.map((j,i)=>kpS(j,pc(rr[i]?.ret),rr[i]?(x=>(ok(x.pc)?br(x.pc,0)+"% CDI · ":""))(vsCDI(rr[i].ret,rr[i].first,rr[i].last))+dBR(rr[i].first)+"–"+dBR(rr[i].last):"")).join("")}</div>${chart(gq,240)}<p class="foot">Cota líquida CVM (INF_DIARIO)${CDI.length?"; % do CDI no período de cada janela":"; CDI indisponível no arquivo"}.</p>`)}
-  return h+ds("Perfil lado a lado · "+(nos?dBR(DT[s.d]):mBR(MS[xm])),tpf)+as_+ds("Posições em debêntures",`<p class="foot" style="margin:0 0 8px">Carteira ${nos?"SQL de "+dBR(DT[s.d]):"CVM de "+mBR(MS[xm])}. Spreads, durations e DL/EBITDA indicativos de ${dBR(D.dmkt||D.base)}; não são taxas históricas da carteira.</p>`+tt.html)+mud+ret}
+  return h+ds("Perfil lado a lado · "+(nos?dBR(DT[s.d]):mBR(MS[xm])),tpf)+rkDr(x.L)+as_+ds("Posições em debêntures",`<p class="foot" style="margin:0 0 8px">Carteira ${nos?"SQL de "+dBR(DT[s.d]):"CVM de "+mBR(MS[xm])}. Spreads, durations e DL/EBITDA indicativos de ${dBR(D.dmkt||D.base)}; não são taxas históricas da carteira.</p>`+tt.html)+mud+ret}
 function navDR(k){if(!DR.list.length)return;const i=DR.list.indexOf(DR.key),j=(i+k+DR.list.length)%DR.list.length;DR.key=DR.list[j];drawer()}
 // ================= eventos =================
 document.addEventListener("click",e=>{const t=e.target;
@@ -4530,7 +4955,7 @@ document.addEventListener("click",e=>{const t=e.target;
   if(t.id=="wlrst"){S.watch=new Set((CR.watchlist||[]).map(c=>c.toUpperCase()));LS("watch",null);go();return}
   if(t.id=="wlexp"){const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([JSON.stringify([...S.watch].sort(),null,2)],{type:"application/json"}));a.download="ativos_monitorados.json";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000);return}});
 document.addEventListener("change",e=>{const t=e.target,s=t.closest("[data-topn]");
-  if(s){const t_=TB[s.dataset.topn];if(!t_)return;t_.o.max=+s.value||0;const map={posicionamento_setor:"pos",posicionamento_grupo:"pos",posicionamento_ativo:"pos",concentracao:"conc",o_que_mudou:"mud",desempenho:"des",emissores_credito:"emi",ativos_monitorados:"mon",quem_detem:"hold"};if(map[t_.o.name])S.n[map[t_.o.name]]=t_.o.max;redrawTB(s.dataset.topn);return}
+  if(s){const t_=TB[s.dataset.topn];if(!t_)return;t_.o.max=+s.value||0;const map={risco_carteira:"rk",alto_retorno_papeis_arriscados:"rkh",quem_carrega_arriscados:"rkc",posicionamento_setor:"pos",posicionamento_grupo:"pos",posicionamento_ativo:"pos",concentracao:"conc",o_que_mudou:"mud",desempenho:"des",emissores_credito:"emi",ativos_monitorados:"mon",quem_detem:"hold"};if(map[t_.o.name])S.n[map[t_.o.name]]=t_.o.max;redrawTB(s.dataset.topn);return}
   if(t.matches("[data-apx]")){S.apx=t.checked;go();return}
   if(t.id=="minp"){S.minP=Math.max(0,+t.value||0);go();return}
   if(t.id=="ev0"||t.id=="ev1"){const v=+t.value,[a,b]=evW();S.ev=t.id=="ev0"?[v,Math.max(v,b)]:[Math.min(a,v),v];go();return}

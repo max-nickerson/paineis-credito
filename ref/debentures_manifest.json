@@ -1,0 +1,150 @@
+{
+ "versao": 1,
+ "arquivo": "debentures.csv.gz",
+ "colunas": [
+  "codigo",
+  "isin",
+  "emissor",
+  "cnpj_emissor",
+  "cnpj_raiz",
+  "cnpj_matriz",
+  "cnpj_fonte",
+  "cnpj_confianca",
+  "cnpj_isin_b3",
+  "setor",
+  "setor_fonte",
+  "setor_grupo",
+  "setor_grupo_fonte",
+  "indexador",
+  "percentual_indexador",
+  "taxa_juros",
+  "remuneracao",
+  "data_emissao",
+  "vencimento",
+  "vencimento_atual",
+  "volume_emissao",
+  "qtd_emitida",
+  "qtd_mercado",
+  "vn_emissao",
+  "vn_atual",
+  "incentivada",
+  "garantia",
+  "emissao",
+  "serie",
+  "registro_cvm",
+  "tipo_oferta",
+  "situacao",
+  "data_saida",
+  "motivo_saida",
+  "anbima_ultima_data",
+  "isin_cda",
+  "fonte_registro",
+  "visto_em",
+  "alterado_em"
+ ],
+ "fontes": {
+  "snd_publicas_registrados": {
+   "url": "https://www.debentures.com.br/exploreosnd/consultaadados/emissoesdedebentures/caracteristicas_e.asp?tip_deb=publicas&op_exc=False",
+   "baixado_em": "2026-12-22T17:32:31",
+   "linhas": 4964,
+   "bytes": 2939992,
+   "sha256": "e4d8e776b924d587a18e423c98519a0a19da773501f23b840dfd1e24a93693f8"
+  },
+  "snd_publicas_excluidos": {
+   "url": "https://www.debentures.com.br/exploreosnd/consultaadados/emissoesdedebentures/caracteristicas_e.asp?tip_deb=publicas&op_exc=True",
+   "baixado_em": "2026-12-22T16:43:32",
+   "linhas": 5213,
+   "bytes": 3253583,
+   "sha256": "f209bc6553a24cefcf80d81f9360704db9b077115b5ea255895dc18035d0c847"
+  },
+  "snd_privadas_registrados": {
+   "url": "https://www.debentures.com.br/exploreosnd/consultaadados/emissoesdedebentures/caracteristicas_e.asp?tip_deb=privadas&op_exc=False",
+   "baixado_em": "2026-12-22T17:32:38",
+   "linhas": 535,
+   "bytes": 283540,
+   "sha256": "ea1d888b3af88291a84a13658e13d4dac15b60da36a91acae8e00dfcae9f7494"
+  },
+  "snd_privadas_excluidos": {
+   "url": "https://www.debentures.com.br/exploreosnd/consultaadados/emissoesdedebentures/caracteristicas_e.asp?tip_deb=privadas&op_exc=True",
+   "baixado_em": "2026-12-22T16:43:43",
+   "linhas": 418,
+   "bytes": 226113,
+   "sha256": "9e8c9b2abeff6af4c2a05e1cd12a5108b7e7109b339e38082251c12126e213ca"
+  },
+  "cvm_cda": {
+   "url": "https://dados.cvm.gov.br/dados/FI/DOC/CDA/DADOS/",
+   "meses": [
+    "202312",
+    "202406",
+    "202412",
+    "202506",
+    "202512",
+    "202607",
+    "202610"
+   ],
+   "pares_codigo_isin": 3177,
+   "baixado_em": "2026-12-22T16:43:43"
+  },
+  "b3_isin": {
+   "url": "https://sistemaswebb3-listados.b3.com.br/isinProxy/IsinCall/GetFileDownload/",
+   "baixado_em": "2026-12-22T16:44:28",
+   "id": 103865,
+   "gerado": "2026-12-22T03:00:16-0300",
+   "isins_debenture": 6280,
+   "bytes": 6543785,
+   "sha256": "0e952937be5d1dc347955eaff591d090b725433d1fc77aa48ea4470df03c164c",
+   "isins_debenture_fora_do_universo": 850,
+   "checado_em": "2026-12-22T17:32:44",
+   "id_atual": 103865
+  },
+  "cvm_cad_cia_aberta": {
+   "url": "https://dados.cvm.gov.br/dados/CIA_ABERTA/CAD/DADOS/cad_cia_aberta.csv",
+   "baixado_em": "2026-12-22T16:45:12",
+   "linhas": 2529,
+   "last_modified": "Tue, 22 Dec 2026 04:17:04 GMT",
+   "bytes": 1496790,
+   "sha256": "5764ce89fc13a1d1bac2928e805f90ddfdfbf328ce7343f51cf924f05296c4dc",
+   "checado_em": "2026-12-22T17:32:46"
+  },
+  "anbima_db": {
+   "url": "https://www.anbima.com.br/informacoes/merc-sec-debentures/arqs/db261221.txt",
+   "baixado_em": "2026-12-22T16:46:43",
+   "codigos": 1252,
+   "bytes": 174904,
+   "sha256": "b91e9baa05e0729cbddeb696a1fdb7a888a4ee447c2080c1f0449227f5da8d45"
+  }
+ },
+ "resumo": {
+  "gerado_em": "2026-12-22T17:32:50",
+  "janela_excluidos_desde": "2023-01-01",
+  "linhas": 6809,
+  "registrados": 5499,
+  "excluidos_na_janela": 1283,
+  "so_cda": 27,
+  "emissores_cnpj": 1928,
+  "cnpj_confianca": {
+   "alta": 6349,
+   "media": 269,
+   "conflito": 164,
+   "baixa": 26,
+   "sem CNPJ": 1
+  },
+  "com_isin": 6656,
+  "com_setor": 3525,
+  "volume_com_setor_pct": 77.6,
+  "volume_com_setor_ou_grupo_pct": 93.8,
+  "conflitos": {
+   "CNPJ: SND (devedor atual) x B3 ISIN (emissor original; em geral incorporacao/reorganizacao)": 164,
+   "ISIN: SND x CVM CDA (em geral ISIN antigo, pre-incorporacao)": 102,
+   "CDA: mesmo codigo com ISINs diferentes entre fundos": 40
+  },
+  "novos_nesta_rodada": 0,
+  "alterados_nesta_rodada": 0,
+  "novos_exemplo": [],
+  "log": [
+   "SND publicas: 0 codigos sairam dos registrados; excluidos reaproveitados",
+   "SND privadas: 0 codigos sairam dos registrados; excluidos reaproveitados",
+   "B3 ISIN: 117 ISINs sem CNPJ; arquivo inalterado"
+  ]
+ }
+}

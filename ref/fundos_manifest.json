@@ -1,0 +1,124 @@
+{
+ "gerado_em": "2026-12-22 17:38",
+ "data_base_cotas": "2026-12-18",
+ "mes_cda": "2026-08",
+ "regra": {
+  "MIN_CREDITO": 0.35,
+  "MIN_PL": 50000000.0,
+  "MAX_DE_FUNDOS": 0.5,
+  "MIN_COTISTAS": 50,
+  "CLASSIFICACOES": [
+   "Renda Fixa",
+   "Multimercado"
+  ],
+  "LIMITE_OCULTO": 0.05,
+  "MIN_MASTER": 0.05,
+  "VERSAO": 3
+ },
+ "assinatura": {
+  "registro_fundo_classe.zip": "2026-12-22 01:28",
+  "extrato_fi.csv": "2026-12-22 01:37",
+  "cda_fi_202611.zip": "2026-12-22 01:03",
+  "cda_fi_202610.zip": "2026-12-22 01:09",
+  "cda_fi_202609.zip": "2026-12-22 01:16",
+  "cda_fi_202608.zip": "2026-12-19 06:33",
+  "cda_fi_202607.zip": "2026-12-19 06:40",
+  "cda_fi_202606.zip": "2026-12-19 06:47",
+  "inf_diario_fi_202411.zip": "2025-10-25 06:17",
+  "inf_diario_fi_202412.zip": "2025-11-29 06:18",
+  "inf_diario_fi_202501.zip": "2025-12-27 06:17",
+  "inf_diario_fi_202502.zip": "2026-01-31 06:18",
+  "inf_diario_fi_202503.zip": "2026-02-28 06:17",
+  "inf_diario_fi_202504.zip": "2026-03-28 06:20",
+  "inf_diario_fi_202505.zip": "2026-04-25 06:18",
+  "inf_diario_fi_202506.zip": "2026-05-30 06:19",
+  "inf_diario_fi_202507.zip": "2026-06-27 06:19",
+  "inf_diario_fi_202508.zip": "2026-07-25 06:20",
+  "inf_diario_fi_202509.zip": "2026-08-29 06:25",
+  "inf_diario_fi_202510.zip": "2026-09-26 06:25",
+  "inf_diario_fi_202511.zip": "2026-10-31 06:24",
+  "inf_diario_fi_202512.zip": "2026-11-28 06:24",
+  "inf_diario_fi_202601.zip": "2026-12-19 06:23",
+  "inf_diario_fi_202602.zip": "2026-12-19 06:21",
+  "inf_diario_fi_202603.zip": "2026-12-19 06:18",
+  "inf_diario_fi_202604.zip": "2026-12-19 06:16",
+  "inf_diario_fi_202605.zip": "2026-12-19 06:14",
+  "inf_diario_fi_202606.zip": "2026-12-19 06:11",
+  "inf_diario_fi_202607.zip": "2026-12-19 06:09",
+  "inf_diario_fi_202608.zip": "2026-12-19 06:07",
+  "inf_diario_fi_202609.zip": "2026-12-19 06:04",
+  "inf_diario_fi_202610.zip": "2026-12-19 06:02",
+  "inf_diario_fi_202611.zip": "2026-12-22 00:54",
+  "inf_diario_fi_202612.zip": "2026-12-22 00:52"
+ },
+ "fontes_baixadas": {
+  "registro_fundo_classe.zip": "2026-12-22 01:28",
+  "cda_fi_202608.zip": "2026-12-19 06:33",
+  "inf_diario_fi_202411.zip": "2025-10-25 06:17",
+  "inf_diario_fi_202412.zip": "2025-11-29 06:18",
+  "inf_diario_fi_202501.zip": "2025-12-27 06:17",
+  "inf_diario_fi_202502.zip": "2026-01-31 06:18",
+  "inf_diario_fi_202503.zip": "2026-02-28 06:17",
+  "inf_diario_fi_202504.zip": "2026-03-28 06:20",
+  "inf_diario_fi_202505.zip": "2026-04-25 06:18",
+  "inf_diario_fi_202506.zip": "2026-05-30 06:19",
+  "inf_diario_fi_202507.zip": "2026-06-27 06:19",
+  "inf_diario_fi_202508.zip": "2026-07-25 06:20",
+  "inf_diario_fi_202509.zip": "2026-08-29 06:25",
+  "inf_diario_fi_202510.zip": "2026-09-26 06:25",
+  "inf_diario_fi_202511.zip": "2026-10-31 06:24",
+  "inf_diario_fi_202512.zip": "2026-11-28 06:24",
+  "inf_diario_fi_202601.zip": "2026-12-19 06:23",
+  "inf_diario_fi_202602.zip": "2026-12-19 06:21",
+  "inf_diario_fi_202603.zip": "2026-12-19 06:18",
+  "inf_diario_fi_202604.zip": "2026-12-19 06:16",
+  "inf_diario_fi_202605.zip": "2026-12-19 06:14",
+  "inf_diario_fi_202606.zip": "2026-12-19 06:11",
+  "inf_diario_fi_202607.zip": "2026-12-19 06:09",
+  "inf_diario_fi_202608.zip": "2026-12-19 06:07",
+  "inf_diario_fi_202609.zip": "2026-12-19 06:04",
+  "inf_diario_fi_202610.zip": "2026-12-19 06:02",
+  "inf_diario_fi_202611.zip": "2026-12-22 00:54",
+  "inf_diario_fi_202612.zip": "2026-12-22 00:52",
+  "extrato_fi.csv": "2026-12-22 01:37"
+ },
+ "cda_oculto": {
+  "cda_fi_202611.zip": {
+   "versao": "2026-12-22 01:03",
+   "oculto": 0.262
+  },
+  "cda_fi_202610.zip": {
+   "versao": "2026-12-22 01:09",
+   "oculto": 0.2681
+  },
+  "cda_fi_202609.zip": {
+   "versao": "2026-12-22 01:16",
+   "oculto": 0.2689
+  },
+  "cda_fi_202608.zip": {
+   "versao": "2026-12-19 06:33",
+   "oculto": 0.0208
+  }
+ },
+ "contagens": {
+  "classes_fif_com_cda": 24738,
+  "universo": 872,
+  "pl_universo_bi": 916.6,
+  "com_retorno_12m": 816,
+  "com_retorno_24m": 660,
+  "incentivados": 272,
+  "previdencia": 231,
+  "com_master": 691,
+  "abre_em_universo": 90,
+  "falhas_por_regra": {
+   "tipo_fif": 246,
+   "ativo": 167,
+   "classificacao": 4427,
+   "nao_exclusivo": 8449,
+   "topo": 6091,
+   "investidor": 16793,
+   "credito": 19358,
+   "pl": 12522
+  }
+ }
+}

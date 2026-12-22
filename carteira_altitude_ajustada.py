@@ -23,6 +23,7 @@ import io
 import itertools
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -46,6 +47,8 @@ BANCO = DB_PRINCIPAL
 INICIO = '2026-07-29'          # inicio do Altitude (corte inferior das consultas)
 PASTA = Path(__file__).resolve().parent / 'carteira_altitude_fluxos'
 CAPITAL_COMPROMETIDO = 793_768_000.0   # R$ (valor oficial informado em 15/12/2026). Usado em "% do capital comprometido".
+ZERO_INCLUI_AUSENTE = True        # R6, regra do zero: ativo AUSENTE na posicao do dia conta como 0 (False = so linha presente com 0)
+SNAP_MESES = 3                    # seletor de data: todo dia com posicao nos ultimos SNAP_MESES meses + o ultimo dia com posicao de cada mes
 LIMITE_QUEBRA_CAIXA = 1_000_000   # R$: quebra entre saldo de abertura e fechamento anterior que vira ajuste inferido (R9)
 TOL_AJUSTE_INFERIDO = 0.05        # a queda da posicao do fundo de caixa precisa bater com a quebra em ate 5%
 TOL_CHECAGEM = 1.0                # R$: tolerancia das checagens que "devem ser 0"
@@ -148,11 +151,23 @@ ROTULO_DIRETO = 'Direto'
 
 REGRAS_TEXTO = [
     ('R1', 'Perspectiva: tudo é medido pelo caixa do Altitude FIM. A fonte dos fluxos é o vcra (movimento efetivo da tesouraria). Boletas só geram fluxo para o FIDC Altitude PM (explodido), e servem de atributo (grupo econômico, indexador, taxa de emissão) para os demais.'),
-    ('R2', 'Data base = última data com posição válida (D-1). Só entram fluxos com data ≤ data base.'),
+    ('R2', 'Data base = última data com posição válida (D-1), ou a última até --data AAAA-MM-DD (mesmo que --ate). Só entram fluxos com data ≤ data base. '
+           'Seletor de data da aba Carteira: o script também calcula a carteira em outras datas (todo dia com posição nos últimos '
+           + str(SNAP_MESES) + ' meses antes da data base e o último dia com posição de cada mês desde o início do fundo), com as mesmas regras, como se a data base fosse '
+           'aquela: fluxos até a data, MTM da posição do dia (regra do zero, R6), participação do FIDC do dia, curva e TIRs até a data. Grupo, emissor e taxas são os da data base. '
+           'As outras abas ficam na data base.'),
     ('R3', 'Cada lançamento do vcra é classificado pelo MTTP_CD (tabela 5A). Saldos (MTTP 251) não são fluxo. Nenhum lançamento pode ficar sem categoria ou sem ativo (checagem).'),
     ('R4', 'Fluxos de ativos são atribuídos à linha pelo ticker do vcra (tabela 5B), porque o vcra não usa o código IAM.'),
     ('R5', 'Sinais na ótica do fundo: negativo = saída de caixa; positivo = entrada. Desembolso total = aporte primário + compra secundário (Vendas ficam em coluna própria). Aplicação em cotas de fundo (MTTP 121) = aporte primário, mesmo sem IPO na boleta (emissão de cotas, inclusive aportes posteriores). Compra de título (MTTP 01 / boletas do FIDC) = aporte primário só se a boleta for IPO; senão, compra secundária, salvo DC26000003G91X (primário). IOF é custo de aquisição. Valor retornado = vendas + amortização + juros recebidos.'),
-    ('R6', 'MTM = total_nav_moeda_fundo da posição na data base: posição direta do FIM + posição do FIDC Altitude PM × participação do FIM no FIDC. Fundos investidos são avaliados pela cota.'),
+    ('R6', 'MTM = total_nav_moeda_fundo da posição na data base: posição direta do FIM + posição do FIDC Altitude PM × participação do FIM no FIDC. Fundos investidos são avaliados pela cota. '
+           'Regra do zero (vale para cada ativo, no FIM direto e no FIDC Altitude PM, em qualquer data exibida): se o total_nav_moeda_fundo do ativo vem 0 '
+           + ('ou o ativo some da posição ' if ZERO_INCLUI_AUSENTE else '') + 'nesse dia, usa-se o valor da data de posição anterior da mesma fonte; se o anterior também for 0'
+           + (' ou ausente' if ZERO_INCLUI_AUSENTE else '') + ', fica 0 (um passo só, nunca encadeia). '
+           'Proteção: não se revive a posição se houve venda, resgate, amortização ou compra do ativo entre a data anterior e o dia (livro de fluxos ou boletas '
+           'de VIEW_FUNDOS_OPERACOES, pela data de operação ou de liquidação): aí o 0 é real (a posição acabou ou mudou) e fica 0, com alerta. '
+           'O valor revivido aparece com ⚠ "MTM estimado" (data usada no tooltip), entra no MTM, nos totais, na TIR (indicativa) e no % PL. '
+           'O PL e a participação do FIM no FIDC continuam os da fonte; a diferença vai para "Saldos do fundo" como contrapartida do MTM estimado, '
+           'e as checagens de PL e da explosão do FIDC descontam essa contrapartida.'),
     ('R7', 'FIDC Altitude PM explodido: fluxos = boletas do FIDC (data da liquidação) × participação; cupons (MTTP 84/92) e amortizações de principal (MTTP 86) do vcra do FIDC são atribuídos à debênture pelo "Op:" do lote de compra, e cada lote é ligado à boleta de mesmo valor ou à boleta que é a soma de 2 a 5 lotes do mesmo dia (ex.: CGEE23 = L192170 + L192171). Compras e vendas do vcra são cobertas pelas boletas (sem dupla contagem).'),
     ('R8', 'Fundos de caixa (Zeragem, Dolomitas, Vértice), títulos públicos / compromissadas e caixa EUR têm fluxo e resultado próprios.'),
     ('R9', 'Ajuste inferido: quebra entre o saldo de abertura do dia e o fechamento anterior (vcra), acima do limite e compatível com a variação da posição de um fundo de caixa, pode gerar um ajuste inferido, não uma operação confirmada. Aparece marcada como INFERIDO e pode ser desligada (--sem-inferidos).'),
@@ -1128,6 +1143,78 @@ def xirr(valores, anos, guess: float = 0.1):
     return float(np.expm1(min(raizes, key=lambda r: abs(r - g)))), len(raizes)
 
 
+def _illinois(f, a: float, b: float, fa: float, fb: float) -> float:
+    """Raiz de f em [a, b] (f(a) e f(b) de sinais opostos) por falsa posicao com a correcao de Illinois, ate a precisao da maquina."""
+    lado, c = 0, 0.5 * (a + b)
+    for _ in range(300):
+        c = (a * fb - b * fa) / (fb - fa)
+        if not a < c < b:
+            c = 0.5 * (a + b)
+        fc = f(c)
+        if fc * fb > 0:
+            b, fb = c, fc
+            fa, lado = (fa * 0.5, -1) if lado == -1 else (fa, -1)
+        elif fc * fa > 0:
+            a, fa = c, fc
+            fb, lado = (fb * 0.5, 1) if lado == 1 else (fb, 1)
+        else:
+            break
+        if b - a <= 2e-16 * max(1.0, abs(c)):
+            break
+    return c
+
+
+def xirr_por_data(valores, anos, guess: float = 0.1, grade=None):
+    """Mesmo resultado do xirr() (mesmas raizes e contagem, ate ~1e-15), mais rapido, para a Carteira das outras datas (seletor):
+    soma os fluxos da mesma data; se a serie em ordem de data troca de sinal uma vez so (regra de Descartes: no maximo uma raiz),
+    acha essa raiz direto no intervalo da grade de xirr(); senao procura as trocas de sinal na mesma grade de xirr() (com
+    grade = (U, G), G = exp(x * U) calculada uma vez para todos os prazos: o sinal de sum v exp(-x t) e o de sum v exp(x u)) e
+    refina cada uma. O refino e por falsa posicao (Illinois) no lugar da bisecao. Devolve a raiz mais proxima do chute."""
+    if len(anos) <= 24:                                                          # poucos fluxos: Python puro (sem overhead do numpy)
+        acc: dict = {}
+        for a_, v_ in zip(np.asarray(anos, dtype=float).tolist(), np.asarray(valores, dtype=float).tolist()):
+            acc[a_] = acc.get(a_, 0.0) + v_
+        par = sorted((a_, v_) for a_, v_ in acc.items() if abs(v_) > 1e-9)
+        u, v = np.array([p_[0] for p_ in par]), np.array([p_[1] for p_ in par])
+    else:
+        u, inv = np.unique(np.asarray(anos, dtype=float), return_inverse=True)
+        v = np.bincount(inv, weights=np.asarray(valores, dtype=float), minlength=len(u))
+        m = np.abs(v) > 1e-9
+        v, u = v[m], u[m]
+    if len(v) < 2 or not (np.any(v < 0) and np.any(v > 0)):
+        return None, 0
+    t = u[-1] - u
+    if not t.any():
+        return None, 0
+    if len(v) <= 24:
+        tl, vl, ex = t.tolist(), v.tolist(), math.exp
+        f = lambda x: sum(vv * ex(-x * tt) for vv, tt in zip(vl, tl))           # noqa: E731
+    else:
+        f = lambda x: float(np.exp(-x * t) @ v)                                    # noqa: E731
+    xs = _XS_TIR
+    if np.count_nonzero(np.diff(np.sign(v))) == 1:
+        a, b = float(xs[0]), float(xs[-1])
+        fa, fb = f(a), f(b)
+        if fa * fb < 0:
+            return float(np.expm1(_illinois(f, a, b, fa, fb))), 1
+        if fa * fb > 0:
+            return None, 0
+    j = np.searchsorted(grade[0], u) if grade is not None else None
+    if j is None or j[-1] >= len(grade[0]) or not np.array_equal(grade[0][j], u):
+        return xirr(v, u, guess)
+    vg = np.zeros(len(grade[0]))
+    vg[j] = v
+    sg = np.sign(grade[1] @ vg)
+    raizes = list(xs[sg == 0.0])
+    for k in np.nonzero(sg[:-1] * sg[1:] < 0)[0].tolist():
+        a, b = float(xs[k]), float(xs[k + 1])
+        raizes.append(_illinois(f, a, b, f(a), f(b)))
+    if not raizes:
+        return None, 0
+    g = np.log1p(guess)
+    return float(np.expm1(min(raizes, key=lambda r: abs(r - g)))), len(raizes)
+
+
 class CDI:
     """Fator CDI acumulado entre uma data x (inclusive) e a data base (exclusive) - R13."""
 
@@ -1234,21 +1321,60 @@ def risco_ativo(D, base) -> tuple[dict, dict]:
     return ratings, durations, hist
 
 
-def ultimo_mtm_cota(pf, g, i, base):
-    """Ultima cota direta (ate 7 dias antes da base) de um fundo sem posicao na base; nunca revive posicao zerada."""
-    hist = pf[(pf['ativo'] == i) & (pf['origem'] == FUNDO) & pf['tipo'].isin(['Fund', 'Fixed Income']) & (pf['date'] <= base)]
-    diario = hist.groupby('date')['nav'].sum(min_count=1).dropna()
-    if diario.empty:
-        return None, None
-    dt, v = diario.index[-1], float(diario.iloc[-1])
-    if not (0 < (base - dt).days <= 7 and np.isfinite(v) and v > 0) or ((hist['date'] == base) & hist['nav'].eq(0)).any() \
-            or g.loc[(g['data'] > dt) & (g['data'] <= base), 'coluna'].isin(['Vendas', 'Amortização', 'Aporte primário', 'Compra secundário']).any():
-        return None, None
-    return v, dt
+PRINCIPAL_COLS = ('Vendas', 'Amortização', 'Aporte primário', 'Compra secundário')   # movimentos que impedem reviver um MTM zerado
 
 
-def historico_mtm(D: dict, base: pd.Timestamp, ids) -> dict:
-    """{id: [[data, mtm], ...]} no ultimo dia de cada mes com posicao (e na data base): FIM direto + FIDC x participacao do dia."""
+def zeros_mtm(D: dict, lv: pd.DataFrame, ate: pd.Timestamp) -> dict:
+    """R6, regra do zero: em cada data de posicao da fonte (FIM direto e FIDC Altitude PM), ativo com total_nav_moeda_fundo 0
+    (ou ausente, se ZERO_INCLUI_AUSENTE) usa o valor da data de posicao anterior da mesma fonte; se o anterior tambem for 0 /
+    ausente, fica 0 (um passo so, sem encadear). Nao revive se houver venda / resgate / amortizacao / compra do ativo entre as
+    duas datas (livro, ou VIEW_FUNDOS_OPERACOES pela data de operacao ou de liquidacao). Vetorizado: todas as datas de uma vez.
+    Devolve {'fim': df, 'pm': df, 'bloq': df}: df = ativo, date, nav (valor revivido), data_ant; bloq = ativo, date, data_ant, fonte."""
+    o = D['ops']
+    eventos = [lv.loc[lv['coluna'].isin(PRINCIPAL_COLS), ['id', 'data']].set_axis(['ativo', 't'], axis=1)]
+    for c in ('date_liquidacao', 'date_operacao'):
+        if c in o.columns:
+            eventos.append(pd.DataFrame({'ativo': o['ativo'], 't': _dt(o[c]).dt.normalize()}))
+    ev = pd.concat(eventos, ignore_index=True).dropna()
+    saida = {}
+    for chave, df in (('fim', D['pos_fim']), ('pm', D['pos_pm'])):
+        p = df[df['tipo'].notna() & (df['date'] <= ate)]
+        datas = np.array(sorted(p['date'].unique()), dtype='datetime64[ns]')
+        a = p[p['tipo'].isin(['Fixed Income', 'Fund']) & ((p['origem'] == FUNDO) if chave == 'fim' else True)]
+        a = a[[not _e_caixa_posicao(i) and i not in ATIVOS_EXCLUIR for i in a['ativo']]]
+        vazio = pd.DataFrame(columns=['ativo', 'date', 'nav', 'data_ant'])
+        if len(datas) < 2 or a.empty:
+            saida[chave], saida['bloq_' + chave] = vazio, vazio
+            continue
+        piv = a.groupby(['ativo', 'date'])['nav'].sum().unstack().reindex(columns=pd.DatetimeIndex(datas))
+        x = piv.to_numpy(dtype=float)
+        if ZERO_INCLUI_AUSENTE:
+            x = np.where(np.isnan(x), 0.0, x)
+        ant, cur = x[:, :-1], x[:, 1:]
+        cand = (cur == 0) & np.isfinite(ant) & (ant != 0)
+        bloq = np.zeros_like(cand)
+        e = ev[ev['ativo'].isin(piv.index)]
+        j = np.searchsorted(datas, e['t'].to_numpy(dtype='datetime64[ns]'), side='left')   # 1a data de posicao >= evento
+        ok = (j >= 1) & (j < len(datas))
+        bloq[piv.index.get_indexer(e['ativo'].to_numpy()[ok]), j[ok] - 1] = True          # evento em (data anterior, data]
+        r, c = np.nonzero(cand & ~bloq)
+        saida[chave] = pd.DataFrame({'ativo': piv.index[r], 'date': datas[c + 1], 'nav': ant[r, c], 'data_ant': datas[c]})
+        r, c = np.nonzero(cand & bloq)
+        saida['bloq_' + chave] = pd.DataFrame({'ativo': piv.index[r], 'date': datas[c + 1], 'nav': ant[r, c], 'data_ant': datas[c]})
+    return saida
+
+
+def nav_corrigido(nav: pd.Series, z: pd.DataFrame, d: pd.Timestamp) -> tuple[pd.Series, dict]:
+    """nav por ativo na data d (fonte) + valores revividos pela regra do zero nessa data. Devolve (nav, {ativo: data_ant})."""
+    zd = z[z['date'] == d]
+    if zd.empty:
+        return nav, {}
+    return nav.add(pd.Series(zd['nav'].to_numpy(), index=zd['ativo'].to_numpy()), fill_value=0.0), dict(zip(zd['ativo'], zd['data_ant']))
+
+
+def historico_mtm(D: dict, base: pd.Timestamp, ids, zero: dict | None = None) -> dict:
+    """{id: [[data, mtm], ...]} no ultimo dia de cada mes com posicao (e na data base): FIM direto + FIDC x participacao do dia,
+    com a regra do zero (R6) aplicada em cada data."""
     pf, pp = D['pos_fim'], D['pos_pm']
     den = pp.groupby('date')['nav'].sum()                                   # participacao do dia: mesma regra do share_pm (R6)
     sh = (pf[pf['origem'] == FUNDO_PM].groupby('date')['nav'].sum() / den[den != 0]).dropna()
@@ -1258,6 +1384,14 @@ def historico_mtm(D: dict, base: pd.Timestamp, ids) -> dict:
     datas = set(pf.groupby(pf['date'].dt.to_period('M'))['date'].max())
     d = pf[(pf['origem'] == FUNDO) & pf['date'].isin(datas)].groupby(['ativo', 'date'])['nav'].sum()
     p = pp[pp['date'].isin(datas)].groupby(['ativo', 'date'])['nav'].sum()
+    for chave in ('fim', 'pm') if zero else ():
+        z = zero[chave][zero[chave]['date'].isin(datas)]
+        if len(z):
+            s_z = pd.Series(z['nav'].to_numpy(), index=pd.MultiIndex.from_arrays([z['ativo'].to_numpy(), pd.DatetimeIndex(z['date'])], names=['ativo', 'date']))
+            if chave == 'fim':
+                d = d.add(s_z, fill_value=0.0)
+            else:
+                p = p.add(s_z, fill_value=0.0)
     p = (p * sh.reindex(p.index.get_level_values('date')).to_numpy()).dropna()
     s = d.add(p, fill_value=0.0)
     s = s[s.index.get_level_values('ativo').isin(list(ids))]
@@ -1267,14 +1401,17 @@ def historico_mtm(D: dict, base: pd.Timestamp, ids) -> dict:
     return out
 
 
-def montar_carteira(D: dict, lv: pd.DataFrame, base: pd.Timestamp, share: float, atr: pd.DataFrame, base_tir: int = 252):
-    """Todas as linhas e totais. Devolve um dicionario autocontido para HTML/CSV."""
+def montar_carteira(D: dict, lv: pd.DataFrame, base: pd.Timestamp, share: float, atr: pd.DataFrame, base_tir: int = 252, zero: dict | None = None):
+    """Todas as linhas e totais. Devolve um dicionario autocontido para HTML/CSV. zero = zeros_mtm() (regra do zero, R6)."""
     cdi, ipca = CDI(D['indices'], base), IPCA(D['indices'])
     tempo = Tempo(cdi, base, base_tir)
     pf, pp = D['pos_fim'], D['pos_pm']
     pf_b, pp_b = pf[(pf['date'] == base) & pf['tipo'].notna()], pp[(pp['date'] == base) & pp['tipo'].notna()]
     pf_dir = pf_b[pf_b['origem'] == FUNDO]
-    nav_fim, nav_pm = pf_dir.groupby('ativo')['nav'].sum(), pp_b.groupby('ativo')['nav'].sum()
+    nav_fim_src, nav_pm_src = pf_dir.groupby('ativo')['nav'].sum(), pp_b.groupby('ativo')['nav'].sum()
+    zero = zero or zeros_mtm(D, lv, base)
+    nav_fim, est_fim = nav_corrigido(nav_fim_src, zero['fim'], base)          # R6: 0 / ausente -> posicao da data anterior
+    nav_pm, est_pm = nav_corrigido(nav_pm_src, zero['pm'], base)
     pl = float(pf_b['nav'].sum())
     pct = lambda x: x / pl if pl else None                                                     # noqa: E731
     alertas: list[dict] = []
@@ -1294,8 +1431,8 @@ def montar_carteira(D: dict, lv: pd.DataFrame, base: pd.Timestamp, share: float,
         return out, c_, sp
 
     ids_fluxo = set(lv.loc[lv['coluna'].isin(FLUXO_COLS) & ~lv['id'].isin(NAO_ATIVO), 'id']) - ATIVOS_EXCLUIR
-    ids_fim = {a for a, t in zip(pf_dir['ativo'], pf_dir['tipo']) if t in ('Fixed Income', 'Fund') and not _e_caixa_posicao(a) and a not in ATIVOS_EXCLUIR}
-    ids_pm = {a for a, t in zip(pp_b['ativo'], pp_b['tipo']) if t == 'Fixed Income' and not _e_caixa_posicao(a) and a not in ATIVOS_EXCLUIR}
+    ids_fim = {a for a, t in zip(pf_dir['ativo'], pf_dir['tipo']) if t in ('Fixed Income', 'Fund') and not _e_caixa_posicao(a) and a not in ATIVOS_EXCLUIR} | set(est_fim)
+    ids_pm = {a for a, t in zip(pp_b['ativo'], pp_b['tipo']) if t == 'Fixed Income' and not _e_caixa_posicao(a) and a not in ATIVOS_EXCLUIR} | set(est_pm)
     ids = sorted(ids_fluxo | ids_fim | ids_pm)
     tipo_pos = pf[pf['tipo'].notna()].drop_duplicates('ativo').set_index('ativo')['tipo']      # 1o tipo visto de cada ativo
     por_id = {i: g for i, g in lv.groupby('id')}
@@ -1328,17 +1465,18 @@ def montar_carteira(D: dict, lv: pd.DataFrame, base: pd.Timestamp, share: float,
         o_, p, q = soma('Vendas'), soma('Amortização'), soma('Juros recebidos')
         m_, r_ = k + l, o_ + p + q
         s_ = r_ - m_ - n
-        mtm = mtm_fonte = float(nav_fim.get(i, 0.0) + nav_pm.get(i, 0.0) * share)
-        mtm_data = None
-        if mtm == 0 and veic == ROTULO_DIRETO and m_ > 0 and ('FIDC' in classe or classe == 'Fundos investidos'):
-            anterior, mtm_data = ultimo_mtm_cota(pf, g, i, base)
-            if anterior is not None:
-                mtm = anterior
-                alertas.append(_al('aviso', f'{i}: MTM estimado pela última posição',
-                                    f'R$ {brl(mtm)} em {mtm_data:%d/%m/%Y}. Sem movimento de principal posterior no livro. '
-                                          'Entra na TIR indicativa; a contrapartida na ponte preserva o PL da fonte.', [i]))
+        mtm_fonte = float(nav_fim_src.get(i, 0.0) + nav_pm_src.get(i, 0.0) * share)
+        mtm = float(nav_fim.get(i, 0.0) + nav_pm.get(i, 0.0) * share)
+        mtm_data = est_fim.get(i, est_pm.get(i))
+        if mtm_data is not None:
+            onde = ' e '.join(n for n, e in (('FIM direto', est_fim), ('FIDC PM', est_pm)) if i in e)
+            alertas.append(_al('aviso', f'{i}: MTM estimado pela última posição',
+                                f'R$ {brl(mtm)}: posição {onde} de {pd.Timestamp(mtm_data):%d/%m/%Y}, porque o total_nav_moeda_fundo veio 0 / ausente na data base '
+                                      '(regra do zero, R6). Sem venda, resgate, amortização ou compra entre as duas datas. Entra na TIR indicativa; '
+                                      'a contrapartida na ponte preserva o PL da fonte.', [i]))
         partes = [n for n, tem in (('FIM direto', i in nav_fim.index), ('FIDC PM × participação', i in nav_pm.index)) if tem]
-        fonte_mtm = f'estimado: última posição FIM em {mtm_data:%d/%m/%Y}' if mtm_data is not None else ' + '.join(partes) or 'sem posição na data base'
+        fonte_mtm = (f'estimado: posição de {pd.Timestamp(mtm_data):%d/%m/%Y} (0 / ausente na data base, R6)' if mtm_data is not None
+                     else ' + '.join(partes) or 'sem posição na data base')
         compras, taxa_compra = [], None
         if (b := bol_id.get(i)) is not None:
             fin = b['exec_financeiro'].to_numpy(dtype=float) * np.where(b['fundo'] == FUNDO_PM, share, 1.0)
@@ -1494,7 +1632,12 @@ def montar_carteira(D: dict, lv: pd.DataFrame, base: pd.Timestamp, share: float,
     if ix_div:
         alertas.append(_al('aviso', f'Indexador do cadastro diferente da posição explodida: {len(ix_div)}',
                         '; '.join(ix_div) + '. O spread usado segue o indexador do cadastro.', [i for i in na if difere(i, 'ix_pos')]))
-    return dict(linhas=linhas, caixa=caixa, caixa_ativo=caixa_ativo, tempo=tempo, hist_mtm=historico_mtm(D, base, ids), base_tir=int(base_tir), subtotais=subtotais, total=total, pl=pl,
+    for chave, rot in (('bloq_fim', 'FIM direto'), ('bloq_pm', 'FIDC PM')):
+        for i, dant in zero[chave].loc[zero[chave]['date'] == base, ['ativo', 'data_ant']].itertuples(index=False):
+            alertas.append(_al('aviso', f'{i}: MTM 0 na data base mantido ({rot})',
+                            f'A posição de {pd.Timestamp(dant):%d/%m/%Y} não é usada (regra do zero, R6): houve venda, resgate, amortização ou compra '
+                                     'do ativo entre as duas datas. Confira a posição.', [i]))
+    return dict(linhas=linhas, caixa=caixa, caixa_ativo=caixa_ativo, tempo=tempo, hist_mtm=historico_mtm(D, base, ids, zero), zero=zero, base_tir=int(base_tir), subtotais=subtotais, total=total, pl=pl,
                 alertas=alertas, cdi=cdi, ipca=ipca, pf_b=pf_b, pp_b=pp_b, cpr_outros=cpr_outros, L_anos=L_anos, L_fcdi=L_fcdi, a_base=a_base)
 
 
@@ -1564,6 +1707,7 @@ def ponte(D: dict, lv: pd.DataFrame, car: dict, base: pd.Timestamp, share: float
              fonte='vcra FIM, categoria Cotistas; PL = Σ posição', tipo='total')]
     # --- checagens
     ativos_fidc = sum(r['resultado'] for r in car['linhas'] if r['veiculo'] == ROTULO_PM)
+    est_fidc = sum(r['mtm'] - r['mtm_fonte'] for r in car['linhas'] if r['veiculo'] == ROTULO_PM)   # MTM estimado (R6) nao esta no FIM
     caixa_fidc = next(c['resultado'] for c in car['caixa'] if c['id'] == 'CAIXA_FIDC')
     pf = D['pos_fim']
     res_pm_cotista = float(pf.loc[(pf['date'] == base) & (pf['origem'] == FUNDO_PM), 'nav'].sum()) + float(fim.loc[fim['id'] == FUNDO_PM, 'valor'].sum())
@@ -1576,7 +1720,8 @@ def ponte(D: dict, lv: pd.DataFrame, car: dict, base: pd.Timestamp, share: float
         chk('PL − Σ MTM da carteira − despesas provisionadas − CPR outros', pl - car['total']['mtm'] - prov_total, TOL_CHECAGEM,
             'ativos + caixa + provisões + CPR outros, líquidos da contrapartida do MTM estimado, devem fechar com o PL'),
         chk('Explosão do FIDC: ativos via FIDC + caixa FIDC + itens do FIDC − resultado do FIDC no FIM',
-            ativos_fidc + caixa_fidc + interno + iof_fidc + desp_fidc + desp_prov_fidc + dif_caixa_fidc + dif_boletas - res_pm_cotista, TOL_CHECAGEM, 'deve ser 0'),
+            ativos_fidc - est_fidc + caixa_fidc + interno + iof_fidc + desp_fidc + desp_prov_fidc + dif_caixa_fidc + dif_boletas - res_pm_cotista, TOL_CHECAGEM,
+            'deve ser 0 (sem o MTM estimado do FIDC, R6, que não está na posição do FIM)'),
         chk('Lançamentos sem classificação / sem ativo', n_nc, 0, 'deve ser 0', 'n'),
         chk('Aplicações em cotas (MTTP 121) fora de Aporte primário', n_fora, 0,
             f'deve ser 0: cotas emitidas = aporte primário, com ou sem IPO (R5); {len(cotas)} aplicações verificadas', 'n'),
@@ -1607,14 +1752,319 @@ def fechar_total(car: dict, saldos: dict) -> None:
                            resultado=res, pct_pl=mtm / pl if pl else None)
 
 
+# ======================================================================================
+# 10b. CARTEIRA EM OUTRAS DATAS (seletor de data da aba Carteira)
+# ======================================================================================
+
+
+def datas_snapshot(D: dict, base: pd.Timestamp) -> list:
+    """Datas da Carteira historica (sem a data base, que e a pagina normal): dias com posicao valida (R2) nos ultimos SNAP_MESES
+    meses antes da base e o ultimo dia com posicao de cada mes desde o inicio do fundo."""
+    p = D['pos_fim']
+    datas = pd.DatetimeIndex(sorted(p.loc[p['tipo'].notna() & p['nav'].notna() & (p['date'] < base), 'date'].unique()))
+    if datas.empty:
+        return []
+    fim_mes = set(pd.Series(datas).groupby(datas.to_period('M')).max())
+    corte = base - pd.DateOffset(months=SNAP_MESES)
+    return [d for d in datas if d > corte or d in fim_mes]
+
+
+def carteiras_historicas(D: dict, m: dict, datas: list, zero: dict) -> dict:
+    """A Carteira (linhas, subtotais, caixa, saldos, totais e KPIs) em cada data d de `datas`, com as mesmas regras de montar_carteira
+    + ponte, como se o script rodasse com --data d: fluxos do livro com data <= d (FIDC x participacao de d), MTM da posicao de d
+    (com a regra do zero, R6), curva e TIRs ate d. Reaproveita o livro e os quadros ja carregados (nenhuma consulta nova) e
+    calcula tudo com numpy por prefixo do livro (o livro esta em ordem de data). Atributos (grupo, emissor, taxas, alvo) sao os da
+    data base. Devolve {data: dict(linhas, caixa, caixa_ativo, subtotais, total, saldos, total_pl, kpis, pl, share, ta, taa, fc)}."""
+    car, lv, base, share_b = m['carteira'], m['livro'], m['base'], m['share']
+    cdi, ipca, tempo, atr = car['cdi'], car['ipca'], car['tempo'], m['atributos']
+    alt = Tempo(cdi, base, 365 if tempo.b == 252 else 252)
+    n_lv = len(lv)
+    L_dt = lv['data'].to_numpy(dtype='datetime64[ns]')
+    L_val0, L_anos, L_fcdi = lv['valor'].to_numpy(dtype=float), car['L_anos'], car['L_fcdi']
+    L_du = cdi.du(lv['data']) if n_lv else np.zeros(0, dtype=int)
+    L_pm = (lv['fundo'] == 'FIDC PM').to_numpy()
+    L_id = lv['id'].astype(str).to_numpy()
+    L_col, L_cat, L_fonte, L_fundo = (lv[c].astype(str).to_numpy() for c in ('coluna', 'categoria', 'fonte', 'fundo'))
+    L_nv = np.array([float(ipca.nivel(x)) for x in lv['data']]) if n_lv else np.zeros(0)
+    idx_id = {i: g.index.to_numpy() for i, g in lv.groupby('id', sort=False)}
+    fluxo_ativo = np.isin(L_col, FLUXO_COLS) & ~np.isin(L_id, list(NAO_ATIVO))
+    pf, pp = D['pos_fim'], D['pos_pm']
+    pf, pp = pf[pf['tipo'].notna()], pp[pp['tipo'].notna()]
+    pdir = pf[pf['origem'] == FUNDO]
+    g_pl = pf.groupby('date')['nav'].sum()
+    g_dir = {d: s.droplevel(0) for d, s in pdir.groupby(['date', 'ativo'])['nav'].sum().groupby(level=0)}
+    g_pm = {d: s.droplevel(0) for d, s in pp.groupby(['date', 'ativo'])['nav'].sum().groupby(level=0)}
+    g_dir_t = pdir.groupby(['date', 'tipo'])['nav'].sum()
+    g_pm_t = pp.groupby(['date', 'tipo'])['nav'].sum()
+    ok_t = lambda t, i: t in ('Fixed Income', 'Fund') and not _e_caixa_posicao(i) and i not in ATIVOS_EXCLUIR   # noqa: E731
+    ids_fim_d = {d: set(x['ativo'][[ok_t(t, i) for t, i in zip(x['tipo'], x['ativo'])]]) for d, x in pdir.groupby('date')}
+    ids_pm_d = {d: set(x['ativo'][[ok_t(t, i) and t == 'Fixed Income' for t, i in zip(x['tipo'], x['ativo'])]]) for d, x in pp.groupby('date')}
+    over_d = {d: float(s[[str(a).startswith('OVERPRE') for a in s.index]].sum()) for d, s in g_pm.items()}
+    num = pf[pf['origem'] == FUNDO_PM].groupby('date')['nav'].sum()
+    den = pp.groupby('date')['nav'].sum()
+    tipo_pos = pf.drop_duplicates('ativo').set_index('ativo')['tipo']
+    o = D['ops']
+    ipo = {i: g for i, g in o[(o['primario'] == 'IPO') & (o['exec_taxa'] > 0)].groupby('ativo', sort=False)}
+    base_rows = {r['id']: r for r in car['linhas']}
+    est_cache, classe_cache = {}, {}
+    dd = D.get('duration_altitude', pd.DataFrame())
+    if {'codigo_IAM_ativo', 'date', 'duration_du'} <= set(dd):
+        dd = dd.assign(dt=_dt(dd['date']), du=pd.to_numeric(dd['duration_du'], errors='coerce'))
+        dd = dd[np.isfinite(dd.du) & (dd.du > 0) & dd.dt.notna()].sort_values('dt', kind='stable')
+        dur_id = {i: (g['dt'].to_numpy(dtype='datetime64[ns]'), g['du'].to_numpy(dtype=float)) for i, g in dd.groupby('codigo_IAM_ativo', sort=False)}
+    else:
+        dur_id = {}
+    txt = lambda a, k: a.get(k) if isinstance(a.get(k), str) else None                         # noqa: E731
+
+    def estatico(i):
+        """Campos que nao dependem da data (os da linha da data base; para ativo fora da base, a mesma conta de montar_carteira)."""
+        if i in est_cache:
+            return est_cache[i]
+        if i in base_rows:
+            r = base_rows[i]
+            e = {k: r[k] for k in ('grupo', 'emissor', 'indexador', 'indexador_alvo', 'indexador_carrego', 'retorno_alvo', 'taxa_emissao',
+                                    'fonte_retorno_alvo', 'fonte_emissao', 'carrego', 'fonte_carrego', 'avisos')}
+        else:
+            a = atr.loc[i] if i in atr.index else pd.Series(dtype=object)
+            alvo, taxa, avisos, fonte_emissao = taxa_e_alvo(a if i in atr.index else None, ipo.get(i))
+            carrego = a.get('carrego')
+            carrego = float(carrego) if carrego is not None and pd.notna(carrego) else None
+            ix_ = txt(a, 'indexador') or '—'
+            e = dict(grupo=txt(a, 'grupo') or '—', emissor=txt(a, 'emissor') or txt(a, 'nome') or '—', indexador=ix_,
+                     indexador_alvo=txt(a, 'indexador_alvo') or ix_, indexador_carrego=txt(a, 'carrego_ix'), retorno_alvo=alvo, taxa_emissao=taxa,
+                     fonte_retorno_alvo=txt(a, 'fonte_retorno_alvo'), fonte_emissao=fonte_emissao,
+                     carrego='verificar' if carrego is not None and carrego > 0.5 else carrego, fonte_carrego=txt(a, 'fonte_carrego'), avisos=avisos)
+        est_cache[i] = e
+        return e
+
+    def classe_de(i, veic):
+        if (i, veic) not in classe_cache:
+            classe_cache[(i, veic)] = classificar_linha(i, veic, tipo_pos.get(i), atr)
+        return classe_cache[(i, veic)]
+
+    U = np.unique(np.concatenate([np.asarray(L_anos, dtype=float), tempo.anos(sorted(datas)) if len(datas) else []]))
+    grade = (U, np.exp(np.outer(_XS_TIR, U)))                                  # xirr_por_data: grade de todas as TIRs das datas
+    out = {}
+    for d in sorted(datas):
+        d = pd.Timestamp(d)
+        k = int(np.searchsorted(L_dt, np.datetime64(d), side='right'))          # livro ate d (prefixo: livro em ordem de data)
+        sh = float(num.get(d, 0.0) / den[d]) if den.get(d, 0) else 0.0          # share_pm(D, d)
+        val = L_val0[:k] * np.where(L_pm[:k], sh / share_b if share_b else 1.0, 1.0)
+        a_d = float(tempo.anos([d])[0])
+        fc_d = float(cdi.fator([d])[0])
+        du_d = int(cdi.du([d])[0])
+        nv_d = float(ipca.nivel(d))
+        anos, fcdi = L_anos[:k], L_fcdi[:k] / fc_d
+        nav_fim_src = g_dir.get(d, pd.Series(dtype=float))
+        nav_pm_src = g_pm.get(d, pd.Series(dtype=float))
+        nav_fim, est_fim = nav_corrigido(nav_fim_src, zero['fim'], d)
+        nav_pm, est_pm = nav_corrigido(nav_pm_src, zero['pm'], d)
+        pl = float(g_pl.get(d, 0.0))
+        pct = lambda x: x / pl if pl else None                                                 # noqa: E731
+        dt_t = lambda g, t: float(g.get((d, t), 0.0))                                           # noqa: E731
+
+        def tirs(sel, finais, chutes=None):
+            vals, an = val[sel], np.append(anos[sel], a_d)
+            tc = -float(np.sum(vals * fcdi[sel])) if len(vals) else 0.0
+            res = [xirr_por_data(np.append(vals, f), an, *(c,) if c is not None else (), grade=grade) if f is not None else (None, 0)
+                   for f, c in zip(finais, chutes or [None] * len(finais))]
+            c_, _ = xirr_por_data(np.append(vals, tc), an, grade=grade)
+            sp = [(1 + t) / (1 + c_) - 1 if t is not None and c_ is not None else None for t, _ in res]
+            return res, c_, sp
+
+        ids_f = set(L_id[:k][fluxo_ativo[:k]]) - ATIVOS_EXCLUIR
+        i_fim, i_pm = ids_fim_d.get(d, set()) | set(est_fim), ids_pm_d.get(d, set()) | set(est_pm)
+        linhas = []
+        for i in sorted(ids_f | i_fim | i_pm):
+            sel = idx_id.get(i, np.zeros(0, dtype=int))
+            sel = sel[:int(np.searchsorted(sel, k))]
+            fontes = set(L_fundo[sel])
+            veic = ROTULO_PM if i in i_pm or fontes == {'FIDC PM'} else ROTULO_DIRETO if i in i_fim or 'FIM' in fontes else ROTULO_PM
+            if {'FIM', 'FIDC PM'} <= fontes:
+                veic = ROTULO_DIRETO + ' + ' + ROTULO_PM
+            classe, e = classe_de(i, veic), estatico(i)
+            cols, v = L_col[sel], val[sel]
+            soma = lambda c: float(v[cols == c].sum())                                          # noqa: E731
+            k_, l_, n_ = -soma('Aporte primário'), -soma('Compra secundário'), -soma('IOF / custos')
+            o_, p_, q_ = soma('Vendas'), soma('Amortização'), soma('Juros recebidos')
+            m_, r_ = k_ + l_, o_ + p_ + q_
+            s_ = r_ - m_ - n_
+            mtm_fonte = float(nav_fim_src.get(i, 0.0) + nav_pm_src.get(i, 0.0) * sh)
+            mtm = float(nav_fim.get(i, 0.0) + nav_pm.get(i, 0.0) * sh)
+            mtm_data = est_fim.get(i, est_pm.get(i))
+            x_ = s_ + mtm
+            taxa, ix_ = e['taxa_emissao'], e['indexador']
+            saldo, base_curva, taxa_curva = mtm, 'Cota do administrador', None
+            if 'Debênture' in classe:
+                if mtm == 0:
+                    saldo, base_curva = 0.0, 'Posição zerada'
+                elif taxa is None:
+                    base_curva = 'Sem taxa de emissão'
+                elif ix_ not in ('CDI+', 'PRE', 'IPCA+'):
+                    base_curva = 'Sem indexador'
+                else:
+                    f_ix = fcdi[sel] if ix_ == 'CDI+' else nv_d / L_nv[sel] if ix_ == 'IPCA+' else np.ones(len(sel))
+                    saldo = float(np.sum(-v * f_ix * (1.0 + float(taxa)) ** ((L_du[sel] - du_d) / 252.0)))
+                    base_curva, taxa_curva = 'Taxa de emissão', float(taxa)
+                    if not np.isfinite(saldo):
+                        saldo, base_curva = mtm, 'Índice ausente'
+            dts = L_dt[sel]
+            primeiro = pd.Timestamp(dts.min()) if len(dts) else None
+            compra = dts[np.isin(cols, ['Aporte primário', 'Compra secundário'])]
+            entrada = pd.Timestamp(compra.min()) if len(compra) else primeiro
+            dias = (d - primeiro).days if primeiro is not None else None
+            tir = tir_cdi = spread = tir_curva = spread_curva = None
+            n_raizes = 0
+            if m_ + n_ > 0:
+                curva_ok = base_curva == 'Taxa de emissão'
+                ((tir, n_raizes), (tir_curva, _)), tir_cdi, (spread, spread_curva) = tirs(
+                    sel, [mtm, saldo if curva_ok else None], [-0.5 if x_ < 0 else 0.1, -0.5 if saldo + s_ < 0 else 0.1])
+                if base_curva in CURVA_IGUAL_MTM:
+                    tir_curva, spread_curva = tir, spread
+            dur = dur_id.get(i)
+            j = int(np.searchsorted(dur[0], np.datetime64(d + pd.Timedelta(days=1)), side='left')) - 1 if dur else -1
+            linhas.append(dict(
+                id=i, classe=classe, veiculo=veic, **e, duration_anos=float(dur[1][j]) / 252 if j >= 0 else None,
+                duration_data=pd.Timestamp(dur[0][j]) if j >= 0 else None, mtm_fonte=mtm_fonte, mtm_data=mtm_data,
+                primeiro_fluxo=primeiro, entrada=entrada, dias_posicao=(d - entrada).days if entrada is not None else None,
+                aporte_primario=k_, compra_secundario=l_, desembolso=m_, iof=n_, vendas=o_, amortizacao=p_, juros=q_, retornado=r_,
+                fluxo_liquido=s_, mtm=mtm, curva=saldo, base_curva=base_curva, efeito_mtm=mtm - saldo, resultado=x_,
+                tir=tir, tir_cdi=tir_cdi, spread=spread, tir_curva=tir_curva, spread_curva=spread_curva,
+                curva_valida=(base_curva == 'Taxa de emissão' or base_curva in CURVA_IGUAL_MTM), dpi=(r_ / (m_ + n_) if m_ + n_ > 0 else None),
+                tvpi=((r_ + mtm) / (m_ + n_) if m_ + n_ > 0 else None), pct_pl=pct(mtm), dias=dias,
+                curto=bool(dias is not None and dias < DIAS_CURTOS and tir is not None), n_raizes=n_raizes, taxa_curva=taxa_curva,
+                tem_posicao=bool(mtm != 0)))
+        ordem = {c: j for j, c in enumerate(ORDEM_CLASSES)}
+        linhas.sort(key=lambda r: (ordem.get(r['classe'], 99), -r['mtm'], r['id']))
+        L_id_k = L_id[:k]
+
+        def agregado(sel_ids, mtm_total, curva_total=None):
+            sel = np.isin(L_id_k, list(sel_ids))
+            if not sel.any():
+                return None, None, None, None, None
+            ((t_, _), (tcv, _)), c_, (sp_, spcv) = tirs(sel, [mtm_total, curva_total])
+            return t_, c_, sp_, tcv, spcv
+
+        def subtotal(sel):
+            s = {kk: float(sum((r[kk] or 0.0) for r in sel)) for kk in SOMA_K}
+            t_, c_, sp_, tcv, spcv = agregado([r['id'] for r in sel], s['mtm'], s['curva'] if all(r['curva_valida'] for r in sel) else None)
+            inv = s['desembolso'] + s['iof']
+            s.update(tir=t_, tir_cdi=c_, spread=sp_, tir_curva=tcv, spread_curva=spcv, n=len(sel), pct_pl=pct(s['mtm']),
+                     dpi=(s['retornado'] / inv if inv > 0 else None), tvpi=((s['retornado'] + s['mtm']) / inv if inv > 0 else None))
+            return s
+
+        subtotais = {}
+        for chave, sel in [('ativos', linhas)] + [(c, [r for r in linhas if r['classe'] == c]) for c in ORDEM_CLASSES] \
+                + [(vv, [r for r in linhas if r['veiculo'] == vv]) for vv in (ROTULO_DIRETO, ROTULO_PM)]:
+            if sel or chave == 'ativos':
+                subtotais[chave] = subtotal(sel)
+        grupos: dict = {}
+        for r in linhas:
+            grupos.setdefault(r['grupo'] if r['grupo'] not in (None, '', '—') else 'Sem grupo', []).append(r)
+        for gname, sel in grupos.items():
+            subtotais['g:' + gname] = subtotal(sel)
+        # caixa (mesma conta de montar_carteira)
+        caixa = []
+        for i, nome in CAIXA_IDS.items():
+            sel = np.nonzero(L_id_k == i)[0]
+            mtm = float(sum(nav_fim_src[[_casa(p, a) for a in nav_fim_src.index]].sum() for p in MTM_CAIXA.get(i, [i])))
+            res_ = float(val[sel].sum()) + mtm
+            tir = None
+            if -float(val[sel][np.isin(L_cat[sel], ['Aplicações / compras', 'IOF'])].sum()) > 0:
+                tir, _ = xirr_por_data(np.append(val[sel], mtm), np.append(anos[sel], a_d), -0.5 if res_ < 0 else 0.1, grade)
+            caixa.append(dict(id=i, nome=nome, veiculo='FIM', mtm=mtm, resultado=res_, tir=tir, pct_pl=pct(mtm)))
+        mtm_brl = float(nav_fim_src.get(ID_CAIXA_BRL, 0.0))
+        caixa.append(dict(id=ID_CAIXA_BRL, nome='Tesouraria (caixa BRL)', veiculo='FIM', mtm=mtm_brl, resultado=0.0, tir=None, pct_pl=pct(mtm_brl)))
+        cpr, over = dt_t(g_pm_t, 'CaixaCPR'), over_d.get(d, 0.0)
+        mtm_fidc = (cpr + over) * sh
+        cpr_outros = dict(fim=dt_t(g_dir_t, 'CaixaCPROutros'), fidc=dt_t(g_pm_t, 'CaixaCPROutros') * sh)
+        res_fidc = float(val[L_col[:k] == 'Caixa FIDC'].sum()) + over * sh
+        caixa.append(dict(id='CAIXA_FIDC', nome='Compromissadas e tesouraria do FIDC Altitude PM', veiculo=ROTULO_PM, mtm=mtm_fidc,
+                          resultado=res_fidc, tir=None, pct_pl=pct(mtm_fidc)))
+        mtm_caixa, res_caixa = float(sum(c['mtm'] for c in caixa)), float(sum(c['resultado'] for c in caixa))
+        sem_fluxo = mtm_brl + cpr * sh
+        t_cx, c_cx, sp_cx, _, _ = agregado([c['id'] for c in caixa], mtm_caixa - sem_fluxo)
+        caixa_ativo = dict(id='CAIXA', nome='Caixa (FIM + FIDC Altitude PM + Dolomitas)', mtm=mtm_caixa, resultado=res_caixa,
+                           tir=t_cx, tir_cdi=c_cx, spread=sp_cx, pct_pl=pct(mtm_caixa), sem_fluxo=sem_fluxo, componentes=caixa)
+        at = subtotais['ativos']
+        total = dict(efeito_mtm=at['efeito_mtm'], mtm=at['mtm'] + mtm_caixa, resultado=at['resultado'] + res_caixa,
+                     mtm_caixa=mtm_caixa, resultado_caixa=res_caixa, curva=at['curva'] + mtm_caixa, pct_pl=pct(at['mtm'] + mtm_caixa),
+                     **{kk: at[kk] for kk in ('desembolso', 'iof', 'fluxo_liquido', 'retornado', 'vendas', 'amortizacao', 'juros', 'aporte_primario', 'compra_secundario')})
+        t, tc, sp, tcv, spcv = agregado([r['id'] for r in linhas] + [c['id'] for c in caixa], total['mtm'] - sem_fluxo,
+                                        total['curva'] - sem_fluxo if all(r['curva_valida'] for r in linhas) else None)
+        total.update(tir=t, tir_cdi=tc, spread=sp, tir_curva=tcv, spread_curva=spcv, fluxo_liquido=total['resultado'] - total['mtm'])
+        # saldos do fundo (mesmos itens da ponte, R17)
+        col_k, cat_k, fonte_k, fim_k = L_col[:k], L_cat[:k], L_fonte[:k], L_fundo[:k] == 'FIM'
+        s_v = lambda mask: float(val[mask].sum())                                               # noqa: E731
+        itens = [total['resultado'], s_v(fim_k & (cat_k == 'Despesas')), s_v(fim_k & (cat_k == 'Ajuste de saldo')), dt_t(g_dir_t, 'Despesa'),
+                 float(nav_fim_src.get(ID_CAIXA_BRL, 0.0)) - s_v(fim_k), s_v(col_k == 'Interno FIM↔FIDC'), s_v(col_k == 'IOF FIDC'),
+                 s_v(np.isin(col_k, ['Despesas FIDC', 'Ajuste FIDC'])), dt_t(g_pm_t, 'Despesa') * sh,
+                 (dt_t(g_pm_t, 'CaixaCPR') + dt_t(g_pm_t, 'CaixaCPROutros')) * sh - s_v(fonte_k == 'vcra altitude pm'),
+                 s_v(col_k == 'Coberto pelas boletas') - s_v(fonte_k == 'trades'), cpr_outros['fim']]
+        mtm_est = sum(r['mtm'] - r['mtm_fonte'] for r in linhas)
+        if mtm_est:
+            itens.append(-mtm_est)
+        calculado = float(sum(itens))
+        prov_total = itens[3] + itens[8] + cpr_outros['fim'] + cpr_outros['fidc'] - mtm_est
+        res_saldos = calculado - total['resultado']
+        saldos = dict(fluxo_liquido=res_saldos - prov_total, mtm=prov_total, resultado=res_saldos, pct_pl=prov_total / pl if pl else None,
+                      cpr_outros=cpr_outros['fim'] + cpr_outros['fidc'])
+        c_ = dict(caixa_ativo=caixa_ativo, subtotais=subtotais, pl=pl, cpr_outros=cpr_outros)
+        fechar_total(c_, saldos)
+        out[d] = dict(linhas=linhas, subtotais=subtotais, caixa_ativo=caixa_ativo, total=total, saldos=saldos, total_pl=c_['total_pl'],
+                      kpis=dict(pl=pl, ativos_mtm=at['mtm'], caixa_mtm=mtm_caixa, resultado=total['resultado'], tir=total['tir'], spread=total['spread']),
+                      pl=pl, share=sh, ta=a_d, taa=float(alt.anos([d])[0]), fc=fc_d)
+    return out
+
+
+LIN_NUM = ('aporte_primario', 'compra_secundario', 'iof', 'vendas', 'amortizacao', 'juros', 'mtm', 'curva',
+           'tir', 'tir_cdi', 'spread', 'tir_curva', 'spread_curva', 'duration_anos')        # colunas numericas da linha no historico
+TIR_K = ('tir', 'tir_cdi', 'spread', 'tir_curva', 'spread_curva')
+ESTATICOS = ('grupo', 'emissor', 'indexador', 'indexador_alvo', 'indexador_carrego', 'retorno_alvo', 'taxa_emissao', 'fonte_retorno_alvo',
+             'fonte_emissao', 'carrego', 'fonte_carrego', 'avisos')
+
+
+def historico_payload(H: dict, car: dict) -> dict:
+    """Carteira das outras datas em forma compacta (a pagina refaz somas, DPI, TVPI e % PL com as mesmas contas do Python):
+    por data, as linhas [id, classe, veiculo, base_curva, mtm_data, entrada, primeiro_fluxo, duration_data, n_raizes, *LIN_NUM],
+    as TIRs dos subtotais, caixa, total e saldos. R$ em centavos e taxas com 10 casas (so exibicao; a data base nao passa por aqui)."""
+    if not H:
+        return {}
+    cl, vc, bc = [], [], []
+    ix = lambda lst, x: lst.index(x) if x in lst else (lst.append(x) or len(lst) - 1)          # noqa: E731
+    rd = lambda x, n: None if x is None or not np.isfinite(x) else round(float(x), n)          # noqa: E731
+    dd = lambda x: pd.Timestamp(x).strftime('%Y-%m-%d') if x is not None and pd.notna(x) else 0  # noqa: E731
+    base_ids = {r['id'] for r in car['linhas']}
+    extra, por_data = {}, {}
+    for d, h in sorted(H.items()):
+        L = []
+        for r in h['linhas']:
+            if r['id'] not in base_ids and r['id'] not in extra:
+                extra[r['id']] = {k: r[k] for k in ESTATICOS}
+            L.append([r['id'], ix(cl, r['classe']), ix(vc, r['veiculo']), ix(bc, r['base_curva']), dd(r['mtm_data']), dd(r['entrada']),
+                      dd(r['primeiro_fluxo']), dd(r['duration_data']), int(r['n_raizes'])]
+                     + [rd(r[k], 2 if k in ('aporte_primario', 'compra_secundario', 'iof', 'vendas', 'amortizacao', 'juros', 'mtm', 'curva')
+                           else 8 if k == 'duration_anos' else 10) for k in LIN_NUM])
+        cx = h['caixa_ativo']
+        por_data[d.strftime('%Y-%m-%d')] = dict(
+            L=L, S={k: [rd(v[t], 10) for t in TIR_K] for k, v in h['subtotais'].items()},
+            C=[[rd(c['mtm'], 2), rd(c['resultado'], 2), rd(c['tir'], 10)] for c in cx['componentes']],
+            CA=[rd(cx['tir'], 10), rd(cx['tir_cdi'], 10), rd(cx['spread'], 10), rd(cx['sem_fluxo'], 2)],
+            T=[rd(h['total'][t], 10) for t in TIR_K], SD=[rd(h['saldos']['mtm'], 2), rd(h['saldos']['resultado'], 2), rd(h['saldos']['cpr_outros'], 2)],
+            K=[rd(h['pl'], 2), rd(h['share'], 12), h['ta'], h['taa'], h['fc']])
+    return dict(datas=sorted(por_data), classes=cl, veiculos=vc, bases_curva=bc, extra=extra, dias_curtos=DIAS_CURTOS,
+                regra=f'todo dia com posição nos últimos {SNAP_MESES} meses antes da data base + o último dia com posição de cada mês',
+                componentes=[[c['id'], c['nome'], c['veiculo']] for c in car['caixa_ativo']['componentes']], por_data=por_data)
+
+
 def construir(dados: dict, ate: date | None, inferidos: bool = True, ate_explicito: bool = False,
-              atributos_extra: dict | None = None, base_tir: int = 252) -> dict:
+              atributos_extra: dict | None = None, base_tir: int = 252, historico: bool = True) -> dict:
     D = preparar(dados)
     base = data_base(D, ate)
     share = share_pm(D, base)
     atr = montar_atributos(D, atributos_extra)
     lv, alertas, res, n_nc = montar_livro(D, base, share, inferidos)
-    car = montar_carteira(D, lv, base, share, atr, base_tir)
+    car = montar_carteira(D, lv, base, share, atr, base_tir, zeros_mtm(D, lv, base))
     cot = kpis_cotista(lv, car['pl'], car)
     linhas_ponte, checagens, saldos = ponte(D, lv, car, base, share, n_nc, cot)
     fechar_total(car, saldos)
@@ -1635,6 +2085,8 @@ def construir(dados: dict, ate: date | None, inferidos: bool = True, ate_explici
     alertas += [_al('aviso', f'{r["id"]}: XIRR com {r["n_raizes"]} raizes',
                  'Fluxos com várias trocas de sinal; exibida a raiz mais próxima do chute.', [r['id']]) for r in linhas if r['n_raizes'] > 1]
     cpr = car['cpr_outros']
+    z = car['zero']
+    bloq = set(z['bloq_fim'].loc[z['bloq_fim']['date'] == base, 'ativo']) | set(z['bloq_pm'].loc[z['bloq_pm']['date'] == base, 'ativo'])   # ja tem alerta R6
     if abs(cpr['fim']) + abs(cpr['fidc']) >= LIMITE_QUEBRA_CAIXA:
         alertas.append(_al('aviso', f'CaixaCPROutros relevante na data base: R$ {brl(cpr["fim"])} (FIM) e R$ {brl(cpr["fidc"])} (FIDC × participação)',
                         'Fica fora do Caixa, em "Saldos do fundo" (CPR outros); o PL continua fechando. Costuma ser resgate/aplicação em trânsito '
@@ -1642,7 +2094,7 @@ def construir(dados: dict, ate: date | None, inferidos: bool = True, ate_explici
     alertas += [_al('aviso', f'{r["id"]}: posição ausente na data base, sem venda/resgate no livro',
                  f'Desembolso R$ {brl(r["desembolso"])}, retornado R$ {brl(r["retornado"])}, MTM 0 → resultado R$ {brl(r["resultado"])}. '
                           f'Provável falha da fonte (CaixaCPROutros do FIM: R$ {brl(cpr["fim"])}); confira a posição antes de usar o resultado.', [r['id']])
-                for r in linhas if not r['tem_posicao'] and r['desembolso'] > 0 and r['retornado'] < 0.5 * r['desembolso']]
+                for r in linhas if not r['tem_posicao'] and r['desembolso'] > 0 and r['retornado'] < 0.5 * r['desembolso'] and r['id'] not in bloq]
     if not any(isinstance(r['retorno_alvo'], (int, float)) for r in linhas):
         alertas.append(_al('aviso', 'Retorno alvo indisponivel',
                         'Nem a posição explodida nem VIEW_FUNDOS_DADOS_ATIVOS trouxeram spread (spread_cdi / spread_ipca); a coluna fica vazia.'))
@@ -1650,8 +2102,12 @@ def construir(dados: dict, ate: date | None, inferidos: bool = True, ate_explici
     alertas += [_al('erro', f'Checagem falhou: {c["nome"]}', f'valor {vu(c, c["valor"])} (tolerância {vu(c, c["tolerancia"])})')
                 for c in checagens if not c['ok']]
     alertas.sort(key=lambda a: {'erro': 0, 'aviso': 1, 'info': 2}[a['nivel']])
-    return dict(D=D, base=base, share=share, base_tir=int(base_tir), tempo_rotulo=car['tempo'].rotulo, atributos=atr, livro=lv, carteira=car,
-                ponte=linhas_ponte, checagens=checagens, cotista=cot, alertas=alertas, resolvedor=res)
+    m = dict(D=D, base=base, share=share, base_tir=int(base_tir), tempo_rotulo=car['tempo'].rotulo, atributos=atr, livro=lv, carteira=car,
+             ponte=linhas_ponte, checagens=checagens, cotista=cot, alertas=alertas, resolvedor=res)
+    t0 = time.perf_counter()
+    m['historico'] = carteiras_historicas(D, m, datas_snapshot(D, base), car['zero']) if historico else {}
+    LOG.info('OK | carteira em %s outras datas (seletor) em %.1fs', len(m['historico']), time.perf_counter() - t0)
+    return m
 
 
 def tir_cota_fechada(base: pd.Timestamp) -> dict:
@@ -1750,7 +2206,7 @@ def montar_payload(m: dict, meta: dict) -> dict:
                                 ['Ajustes inferidos', 'ligados' if meta['inferidos'] else 'desligados']]),
         # chaves novas (a pagina funciona sem elas)
         tau_alt=dict(zip(chaves, alt.anos(datas).tolist())), tau_alt_rotulo=alt.rotulo, cdi_fator=dict(zip(chaves, car['cdi'].fator(datas).tolist())),
-        hist_mtm=car['hist_mtm'], limites=LIMITES,
+        hist_mtm=car['hist_mtm'], limites=LIMITES, historico=historico_payload(m.get('historico'), car),
     ))
 
 
@@ -1860,6 +2316,7 @@ input.ed:focus{outline:2px solid var(--lar);border-color:var(--lar)}
 input.ed.on{background:var(--lars);border-color:var(--lar);font-weight:700}
 input.ed.inv{border-color:var(--neg)}
 .ix{color:var(--mu);font-size:11px}
+.dsel{display:inline-flex;gap:6px;align-items:center;font-size:12px;font-weight:400;text-transform:none;letter-spacing:0;color:var(--tx)}
 .banner{border:1px solid var(--lar);background:var(--lars);border-radius:8px;padding:6px 12px;margin:0 0 10px}
 .empty{color:var(--mu);padding:16px 0;text-align:center}
 .foot{color:var(--mu);font-size:11px;margin:8px 0 0}
@@ -1928,7 +2385,7 @@ const cdi=x=>ok(x)?(x>=0?'CDI+':'CDI−')+fmt(Math.abs(x)*100,2)+'%':'—';
 const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const sg=(x,t)=>'<span class="'+(ok(x)&&x<0&&/[1-9]/.test(t)?'neg':'')+'">'+t+'</span>';
 const norm=s=>String(s||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();
-const CAP=D.meta.capital,TAU=D.tau||{},TIRB=D.meta.tir_rotulo;
+const CAP=D.meta.capital,TIRB=D.meta.tir_rotulo;let TAU=D.tau||{};
 
 /* ---------------- exportacao para Excel (.xlsx gerado no navegador, sem bibliotecas) ---------------- */
 const XL={
@@ -2007,17 +2464,17 @@ function planilhas(){
  S.push({name:'Ponte',cols:[{h:'Item',w:90},{h:'Valor (R$)',t:'n',w:18},{h:'Fonte',w:48},{h:'Tipo',w:10}],rows:D.ponte.map(p=>[p.rotulo,p.valor,p.fonte,p.tipo]),bold:new Set(D.ponte.map((p,i)=>(p.tipo==='total'||p.tipo==='subtotal')?i:-1).filter(i=>i>=0))});
  S.push({name:'Checagens',cols:[{h:'Checagem',w:80},{h:'Valor',t:'n',w:16},{h:'Unidade',w:9},{h:'Tolerância',t:'n',w:14},{h:'OK',w:6},{h:'Regra',w:70}],rows:D.checagens.map(c=>[c.nome,c.valor,uni(c),c.tolerancia,c.ok?'sim':'NÃO',c.nota])});
  S.push({name:'Alertas',cols:[{h:'Nível',w:10},{h:'Título',w:70},{h:'Texto',w:120}],rows:D.alertas.map(a=>[a.nivel,a.titulo,a.texto])});
- const par=[['Fundo',D.meta.fundo],['Data base',D.meta.base],['Gerado em',D.meta.gerado],['Fonte dos dados',D.meta.fonte],['Base da TIR',TIRB],['Linhas no livro',D.livro.length]]
+ const par=[['Fundo',D.meta.fundo],['Data base',D.meta.base],...(VON?[['Carteira exibida em (seletor)',VD]]:[]),['Gerado em',D.meta.gerado],['Fonte dos dados',D.meta.fonte],['Base da TIR',TIRB],['Linhas no livro',D.livro.length]]
   .concat(D.regras.parametros.map(([k,v])=>[k,typeof v==='number'?v:pv(v)]));
  const eds=Object.entries(EDIT).flatMap(([id,e])=>Object.entries(e).map(([k,v])=>['Edição local (não oficial): '+id+' · '+k,v]));
  S.push({name:'Parâmetros',cols:[{h:'Parâmetro',w:60},{h:'Valor',w:50}],rows:par.concat(eds.length?eds:[['Edições locais','nenhuma']])});
  return S;
 }
-function exportarExcel(){baixarBlob('carteira_altitude_'+D.meta.base+'.xlsx',buildXlsx(planilhas()));}
+function exportarExcel(){baixarBlob('carteira_altitude_'+(VON?VD:D.meta.base)+'.xlsx',buildXlsx(planilhas()));}
 
 /* ---------------- retorno alvo editavel: estado e recalculo (so no navegador; nao grava nada) ---------------- */
-const EDIT=Object.create(null);                                                   /* id -> campos da taxa editados (decimais) */
-const FL={};for(const x of D.livro){(FL[x[8]]=FL[x[8]]||[]).push(x);}      /* fluxos do livro por ativo */
+const EDIT0=Object.create(null),EDIT=EDIT0;                                                   /* id -> campos da taxa editados (decimais) */
+let FL={};for(const x of D.livro){(FL[x[8]]=FL[x[8]]||[]).push(x);}      /* fluxos do livro por ativo */
 const IXOK=['CDI+','IPCA+','PRE'];
 function xirrJS(vals,taus,guess){            /* mesma logica do xirr() do Python: tau = anos de cada fluxo ate a data base; grade em ln(1+r), todas as raizes, a mais proxima do chute */
  const v0=[],d0=[];for(let i=0;i<vals.length;i++){if(Math.abs(vals[i])>1e-9){v0.push(vals[i]);d0.push(taus[i]);}}
@@ -2061,7 +2518,7 @@ function membros(key,L){
 const grp=r=>(r.grupo&&r.grupo!=='—'&&r.grupo!=='–')?r.grupo:'Sem grupo';
 function recalcular(){
  totalCache=null;
- const afet=new Set([...Object.keys(EDIT),...prevAf]);
+ const EDIT=VON?{}:EDIT0,afet=VON?new Set():new Set([...Object.keys(EDIT),...prevAf]);     /* outra data (seletor): sem edicao de taxa */
  R=D.linhas.map(r0=>{
   if(!(r0.id in EDIT))return r0;
   const ed=EDIT[r0.id],r={...r0,...ed,editado:Object.hasOwn(ed,'retorno_alvo')};
@@ -2107,7 +2564,7 @@ function medias(mem){
  const M={todos:{}};
  for(const [k,ix] of [['retorno_alvo','indexador_alvo'],['carrego','indexador_carrego'],['taxa_emissao','indexador'],['duration_anos',null]]){
   const a=new Map(),b=new Map();for(const r of mem){const v=r[k],w=r.mtm;if(!(w>0)||!Number.isFinite(v))continue;
-   const manual=Object.hasOwn(EDIT[r.id]||{},k);
+   const manual=!VON&&Object.hasOwn(EDIT[r.id]||{},k);
    const i=ix?(manual?indexadorTaxa(r,ix):r[ix]):'';
    const j=!ix?'':k==='taxa_emissao'?String(i??'').trim():indexadorTaxa(r,ix);          /* visual: cada indexador na sua media; taxa de emissao sem indexador fica fora */
    if(!ix||j&&j!=='–'&&j!=='—'&&j!=='-'){const q=b.get(j)||[0,0,0];q[0]+=v*w;q[1]+=w;q[2]++;b.set(j,q);}
@@ -2152,16 +2609,16 @@ const RK=s=>{const m=/(AAA|AA|A|BBB|BB|B|CCC|CC|C|D)([+-]?)/.exec(String(s||'').
 const B12=(d=>{d.setFullYear(d.getFullYear()-1);return d.toISOString().slice(0,10);})(new Date(D.meta.base+'T00:00:00Z'));
 function rebaixa(r){const h=(r.rating_hist||[]).filter(x=>RK(x[1])!=null);   /* ultima piora de nota nos 12 meses ate a base */
  for(let i=h.length-1;i>0;i--)if(h[i][0]>=B12&&RK(h[i][1])>RK(h[i-1][1]))return h[i-1][1]+' → '+h[i][1]+' em '+dt(h[i][0]);return null;}
-const FC=D.cdi_fator||null,TA=D.tau_alt||null,TAR=D.tau_alt_rotulo||'';
+let FC=D.cdi_fator||null,TA=D.tau_alt||null;const TAR=D.tau_alt_rotulo||'';
 function ksPme(fl,fim){if(!FC||!fl.length)return null;let e=0,s=0;for(const x of fl){const f=FC[x[0]];x[6]>0?e+=x[6]*f:s-=x[6]*f;}return s>0?(e+fim)/s:null;}
 function tirAlt(fl,fim){if(!TA||!FC||!fl.length)return [null,null];const vs=fl.map(x=>x[6]),ts=fl.map(x=>TA[x[0]]).concat(0);
  const t=xirrJS(vs.concat(fim),ts,vs.reduce((a,b)=>a+b,0)+fim<0?-0.5:0.1),c=xirrJS(vs.concat(-fl.reduce((a,x)=>a+x[6]*FC[x[0]],0)),ts,0.1);
  return [t,ok(t)&&ok(c)?(1+t)/(1+c)-1:null];}
 function flags(r){
  const f=[],A=(n,t)=>f.push({n,t});
- for(const a of ALI[r.id]||[])if(a.nivel!=='info')A(a.nivel,a.titulo+' — '+a.texto);
+ for(const a of VON?[]:ALI[r.id]||[])if(a.nivel!=='info')A(a.nivel,a.titulo+' — '+a.texto);   /* alertas do script: da data base */
  for(const a of r.avisos||[])if(!f.some(x=>x.t.includes(a)))A('aviso',a);
- if(r.mtm_data&&!f.some(x=>x.t.includes('MTM estimado')))A('aviso','MTM estimado: última posição em '+dt(r.mtm_data)+' (TIR indicativa)');
+ if(r.mtm_data&&!f.some(x=>x.t.includes('MTM estimado')))A('aviso','MTM estimado: total_nav_moeda_fundo 0 / ausente; usada a posição de '+dt(r.mtm_data)+' (R6, TIR indicativa)');
  if(SEM_CURVA.includes(r.base_curva))A('aviso',r.base_curva+': curva = MTM, sem TIR s/ MTM');
  const mc=mtmCurva(r);if(mc!=null&&(mc<.98||mc>1.02))A('aviso','MTM / curva = '+pc1(mc)+' (fora de 98%–102%)');
  const dm=dMarc(r);if(dm!=null&&dm>.01)A('aviso','Carrego (spread) '+bp(dm)+' bps acima da taxa de emissão (sinal de estresse)');
@@ -2295,6 +2752,7 @@ const COLS=[
 ];
 function val(c,r){switch(c.k){case 'pct_cap':return pcap(r);case 'alvo':return r.retorno_alvo;case 'emi':return r.taxa_emissao;case 'mtmcurva':return mtmCurva(r);case 'grupo':return grp(r);default:return r[c.k];}}
 function inpTaxa(r,k){const [ik,fk]=TAXAS[k],ix=indexadorTaxa(r,ik),v=r[k],ed=Object.hasOwn(EDIT[r.id]||{},k),txt=typeof v==='number'?fmt(v*100,2):'';
+ if(VON)return '<span class="ix">'+esc(ix)+'</span> <span title="Edição só na data base">'+(txt||(v==='verificar'?'verificar':'—'))+'</span>';
  const tip=(ed?'Editado localmente; apague para restaurar. ':'Digite em pontos percentuais e confirme com Enter ou Tab. ')+(r[fk]?'Fonte: '+r[fk]+'. ':'')+(k==='carrego'?'Referência: não altera a curva.':(!r.tem_posicao||!IXOK.includes(ix)?'Sem posição ou indexador válido: não altera a curva.':'Muda o saldo na curva e a TIR s/ MTM.'));
  return '<span class="ix">'+esc(ix)+'</span> <input class="ed'+(ed?' on':'')+'" data-id="'+esc(r.id)+'" data-k="'+k+'" data-o="'+txt+'" value="'+txt+'" placeholder="'+(v==='verificar'?'verificar':'—')+'" inputmode="decimal" title="'+esc(tip)+'" aria-label="'+esc(k+' de '+r.id)+'">';}
 const veic=v=>!v?'':v==='Direto'?'<span class="vh dir">Direto</span>':v.startsWith('via')?'<span class="vh pm">FIDC</span>':'<span class="vh pm">Direto + FIDC</span>';
@@ -2371,8 +2829,8 @@ function renderBarra(){
   ' <span>Agrupar por</span> '+segc('modo',CS.modo,[['classe','Classe'],['grupo','Grupo econômico'],['lista','Sem grupos']])+' '+
   Object.keys(GON).map(g=>'<span class="chip cl g'+g+(GON[g]?' on':'')+'" data-gc="'+g+'" title="Mostrar/ocultar as colunas de '+GR[g]+'"><i class="gd"></i>'+GR[g]+'</span>').join('')+
   '<span class="chip cl'+(CS.zer?' on':'')+'" data-set="zer:!">Posições zeradas</span>'+
-  '<span class="sg" title="Zoom da tabela"><span data-zoom="-10">−</span><span data-zoom="0" id="zv">'+CS.z+'%</span><span data-zoom="10">+</span></span>'+(n?' <span class="btn alt" data-act="restaurar">Restaurar taxas ('+n+' editado'+(n>1?'s':'')+')</span>':'');
- $('cban').innerHTML=n?'<div class="banner">▲ '+n+' ativo(s) com retorno alvo/carrego editado localmente: curva, TIR s/ MTM e subtotais recalculados no navegador — não é o número oficial.</div>':'';
+  '<span class="sg" title="Zoom da tabela"><span data-zoom="-10">−</span><span data-zoom="0" id="zv">'+CS.z+'%</span><span data-zoom="10">+</span></span>'+(n&&!VON?' <span class="btn alt" data-act="restaurar">Restaurar taxas ('+n+' editado'+(n>1?'s':'')+')</span>':'');
+ $('cban').innerHTML=(VON?'<div class="banner">◷ Carteira em <b>'+dt(VD)+'</b> (data base: '+dt(D.meta.base)+'): fluxos até '+dt(VD)+', MTM da posição desse dia (com a regra do zero, R6), curva e TIRs até '+dt(VD)+'; participação do FIM no FIDC '+pc1(D.meta.share)+'. Grupo, emissor e taxas são os da data base; editar taxas, alertas do script, Ponte, Livro e Qualidade só na data base. <span class="btn" data-act="database">Voltar à data base</span></div>':'')+(n&&!VON?'<div class="banner">▲ '+n+' ativo(s) com retorno alvo/carrego editado localmente: curva, TIR s/ MTM e subtotais recalculados no navegador — não é o número oficial.</div>':'');
 }
 const custoV=x=>ok(x)?'bruta − cotista: '+bp(x)+' bps':'';
 function takeResumo(){const k=D.kpis,c=k.cotista.cota_fechada||{},A=SUB.ativos;
@@ -2381,14 +2839,15 @@ let KSA,TALT;
 function renderKpis(){
  const k=D.kpis,c=k.cotista.cota_fechada||{},A=SUB.ativos,sd=D.saldos.mtm,u=UN[un].l;
  if(KSA===undefined){const ia=new Set(D.linhas.map(r=>r.id)),it=new Set(IDS);KSA=ksPme(D.livro.filter(x=>ia.has(x[8])),SUB.ativos.mtm);TALT=tirAlt(D.livro.filter(x=>it.has(x[8])),D.total_com_caixa.mtm-(D.caixa_ativo.sem_fluxo||0))[0];}
- const tirSub=NEST?'Indicativa: inclui MTM estimado':D.alertas.some(a=>a.titulo.includes('posição ausente na data base'))?'Indicativa: posição sem marca':'Fluxos e MTM de ativos + caixa, sem saldos';
- const h=kpi('PL na data-base',money(k.pl),'Ativos + caixa + saldos','','<b>PL na data base</b><br>Ativos '+pc1(k.ativos_mtm/k.pl)+' · caixa '+pc1(k.caixa_mtm/k.pl)+' · saldos '+pc1(sd/k.pl)+'<br>'+dual(k.pl))+
+ const NEST=D.linhas.filter(r=>r.mtm_data).length,DB=VON?'em '+dt(VD):'na data-base';
+ const tirSub=NEST?'Indicativa: inclui MTM estimado':!VON&&D.alertas.some(a=>a.titulo.includes('posição ausente na data base'))?'Indicativa: posição sem marca':'Fluxos e MTM de ativos + caixa, sem saldos';
+ const h=kpi('PL '+DB,money(k.pl),'Ativos + caixa + saldos','','<b>PL '+DB.replace('-',' ')+'</b><br>Ativos '+pc1(k.ativos_mtm/k.pl)+' · caixa '+pc1(k.caixa_mtm/k.pl)+' · saldos '+pc1(sd/k.pl)+'<br>'+dual(k.pl))+
   kpi('Capital comprometido',CAP?money(CAP):'—',CAP?'PL atual / compromisso: '+pc1(k.pl/CAP)+'<div class="cbar"><i style="width:'+Math.min(100,(A.desembolso/CAP||0)*100)+'%"></i></div>'+money(A.desembolso)+' desembolsado ('+pc1(A.desembolso/CAP)+')':'','',CAP?'<b>Desembolsado pelos ativos</b><br>'+dual(A.desembolso)+' de '+dual(CAP):'')+
   kpi('Ativos (MTM, ex-caixa)',money(k.ativos_mtm),pc1(k.ativos_mtm/k.pl)+' do PL · DPI '+mult(A.dpi)+' · TVPI '+mult(A.tvpi),'','<b>Ativos (ex-caixa)</b><br>Devolvido: '+dual(A.retornado)+' (DPI '+mult(A.dpi)+')<br>TVPI '+mult(A.tvpi)+(ok(KSA)?'<br>KS-PME '+mult(KSA)+' (acima de 1,00x = bateu o CDI)':''))+
-  kpi('Caixa na data-base',money(k.caixa_mtm),pc1(k.caixa_mtm/k.pl)+' do PL · sem CPR outros')+
-  kpi('TIR bruta (ativos + caixa)',cdi(k.spread),(SEMCLS?'<span class="neg">'+fmt(SEMCLS.valor,0)+' lançamento(s) sem classificação</span> · ':'')+tirSub+' · '+pc(k.tir)+' a.a.','n','<b>TIR bruta</b> '+pc(k.tir)+' a.a. nominal, '+esc(TIRB)+(ok(TALT)?'<br>Em '+esc(TAR)+': '+pc(TALT):'')+'<br>'+esc(tirSub)+(NEST?'<br>'+NEST+' ativo(s) com MTM estimado pela última posição':''))+
-  kpi('TIR líquida do cotista',cdi(c.spread),ok(c.spread)?pc(c.nominal_aa)+' a.a. nominal · Fluxos e PL até '+dt(c.data):'TIR líquida indisponível','p',ok(c.spread)?'<b>TIR líquida do cotista</b><br>'+custoV(k.spread-c.spread):'');
- return slide('Carteira <span class="mu" style="text-transform:none;letter-spacing:0;font-weight:400">· '+u+'</span>','<div class="kpis">'+h+'</div>',{take:takeResumo(),tip:'TIR = XIRR dos fluxos com o MTM como fluxo final; CDI+ = (1+TIR)/(1+TIR do CDI nos mesmos fluxos) − 1.'});
+  kpi('Caixa '+DB,money(k.caixa_mtm),pc1(k.caixa_mtm/k.pl)+' do PL · sem CPR outros')+
+  kpi('TIR bruta (ativos + caixa)',cdi(k.spread),(SEMCLS&&!VON?'<span class="neg">'+fmt(SEMCLS.valor,0)+' lançamento(s) sem classificação</span> · ':'')+tirSub+' · '+pc(k.tir)+' a.a.','n','<b>TIR bruta</b> '+pc(k.tir)+' a.a. nominal, '+esc(TIRB)+(ok(TALT)?'<br>Em '+esc(TAR)+': '+pc(TALT):'')+'<br>'+esc(tirSub)+(NEST?'<br>'+NEST+' ativo(s) com MTM estimado pela última posição':''))+
+  kpi('TIR líquida do cotista',cdi(c.spread),ok(c.spread)?pc(c.nominal_aa)+' a.a. nominal · Fluxos e PL até '+dt(c.data):VON?'Só na data base':'TIR líquida indisponível','p',ok(c.spread)?'<b>TIR líquida do cotista</b><br>'+custoV(k.spread-c.spread):'');
+ return slide('Carteira <span class="mu" style="text-transform:none;letter-spacing:0;font-weight:400">· '+u+(VON?' · em '+dt(VD):'')+'</span>','<div class="kpis">'+h+'</div>',{take:takeResumo(),tools:seletorData(),tip:'TIR = XIRR dos fluxos com o MTM como fluxo final; CDI+ = (1+TIR)/(1+TIR do CDI nos mesmos fluxos) − 1.'});
 }
 let CM='ativo',CMT=0;const NBAR=15;
 function renderResultado(){
@@ -2408,6 +2867,52 @@ function renderCarteira(){
  $('t_carteira').innerHTML=renderKpis()+'<section class="sl"><div class="bar" id="cbar"></div><div id="cban"></div><div id="ctab"></div><p class="foot">Valores em <b>'+UN[un].l+'</b> · negativo = saída de caixa · subtotais globais (ignoram filtros) · Retorno alvo e Carrego editáveis (Enter/Tab) · <span class="dot d-taxa"></span>curva pela taxa de emissão <span class="dot d-sem"></span>sem taxa <span class="dot d-ed"></span>editada · <span class="warn">⚠</span> MTM estimado ou prazo curto · totais: taxas e duration = média ponderada pelo MTM só dos ativos com número (<sup>*</sup> há outro indexador fora da média; passe o mouse) · veículo e flags: passe o mouse no ticker · clique na linha para a ficha</p></section><div id="cres"></div>';
  renderBarra();renderTabela();renderResultado();
 }
+
+/* ---------------- Carteira em outra data (seletor; Python pre-calcula cada data, a pagina so refaz somas e razoes) ---------------- */
+const HI=D.historico&&D.historico.datas&&D.historico.datas.length?D.historico:null;
+let VD=null,VON=false;                         /* VD = data escolhida (null = data base); VON = dados globais trocados para VD (so na aba Carteira e na gaveta) */
+const B0={linhas:D.linhas,subtotais:D.subtotais,total_pl:D.total_pl,total_com_caixa:D.total_com_caixa,caixa_ativo:D.caixa_ativo,saldos:D.saldos,kpis:D.kpis,livro:D.livro,tau:TAU,fc:FC,ta:TA,fl:FL,share:D.meta.share},VC={};
+const SOMA=['aporte_primario','compra_secundario','desembolso','iof','vendas','amortizacao','juros','retornado','fluxo_liquido','mtm','curva','efeito_mtm','resultado'];
+function montarData(d){                        /* mesmas contas de montar_carteira / fechar_total (Python) sobre os numeros da data d */
+ if(VC[d])return VC[d];
+ const H=HI.por_data[d],[pl,sh,ta,taa,fc]=H.K,ef=B0.share?sh/B0.share:1,bm=new Map(B0.linhas.map(r=>[r.id,r])),pp=x=>pl?x/pl:null;
+ const dias=s=>s?Math.round((Date.parse(d)-Date.parse(s))/864e5):null;
+ const linhas=H.L.map(a=>{const [id,ci,vi,bi,md,en,pf,ddu,nr,ap,cs,iof,ve,am,ju,mtm,curva,tir,tc,sp,tcv,spcv,dur]=a,r0=bm.get(id)||HI.extra[id]||{};
+  const bc=HI.bases_curva[bi],des=ap+cs,ret=ve+am+ju,fl=ret-des-iof,inv=des+iof,rh=(r0.rating_hist||[]).filter(x=>x[0]<=d),rt=rh.at(-1),di=dias(pf||null);
+  return {...r0,id,classe:HI.classes[ci],veiculo:HI.veiculos[vi],base_curva:bc,mtm_data:md||null,entrada:en||null,primeiro_fluxo:pf||null,duration_data:ddu||null,duration_anos:dur,n_raizes:nr,
+   aporte_primario:ap,compra_secundario:cs,desembolso:des,iof,vendas:ve,amortizacao:am,juros:ju,retornado:ret,fluxo_liquido:fl,mtm,curva,efeito_mtm:mtm-curva,resultado:fl+mtm,
+   tir,tir_cdi:tc,spread:sp,tir_curva:tcv,spread_curva:spcv,curva_valida:bc==='Taxa de emissão'||bc==='Cota do administrador'||bc==='Posição zerada',
+   dpi:inv>0?ret/inv:null,tvpi:inv>0?(ret+mtm)/inv:null,pct_pl:pp(mtm),dias:di,dias_posicao:en?dias(en):null,curto:di!=null&&di<HI.dias_curtos&&tir!=null,
+   taxa_curva:bc==='Taxa de emissão'?r0.taxa_emissao:null,tem_posicao:mtm!==0,fonte_mtm:md?'estimado: posição de '+dt(md)+' (0 / ausente em '+dt(d)+', R6)':null,
+   rating:rt?rt[1]:null,rating_data:rt?rt[0]:null,rating_hist:rh,compras:(r0.compras||[]).filter(c=>c[0]<=d),curva_detalhe:[],fluxos_curva:[],avisos:r0.avisos||[]};});
+ const gk=r=>r.grupo!=null&&r.grupo!==''&&r.grupo!=='—'?r.grupo:'Sem grupo';
+ const mem=k=>k==='ativos'?linhas:k.startsWith('g:')?linhas.filter(r=>gk(r)===k.slice(2)):linhas.filter(r=>r.classe===k||r.veiculo===k);
+ const subtotais={};
+ for(const [k,t] of Object.entries(H.S)){const sel=mem(k),s={};for(const c of SOMA)s[c]=sel.reduce((a,r)=>a+(r[c]||0),0);const inv=s.desembolso+s.iof;
+  subtotais[k]=Object.assign(s,{tir:t[0],tir_cdi:t[1],spread:t[2],tir_curva:t[3],spread_curva:t[4],n:sel.length,pct_pl:pp(s.mtm),dpi:inv>0?s.retornado/inv:null,tvpi:inv>0?(s.retornado+s.mtm)/inv:null});}
+ const comp=HI.componentes.map(([id,nome,veiculo],i)=>{const [m,res,tir]=H.C[i];return {id,nome,veiculo,mtm:m,resultado:res,tir,pct_pl:pp(m),fluxo_liquido:res-m};});
+ const mc=comp.reduce((a,c)=>a+c.mtm,0),rc=comp.reduce((a,c)=>a+c.resultado,0),at=subtotais.ativos;
+ const caixa_ativo={id:'CAIXA',nome:B0.caixa_ativo.nome,mtm:mc,resultado:rc,tir:H.CA[0],tir_cdi:H.CA[1],spread:H.CA[2],pct_pl:pp(mc),sem_fluxo:H.CA[3],componentes:comp,fluxo_liquido:rc-mc};
+ const pick=o=>Object.fromEntries(['desembolso','aporte_primario','compra_secundario','iof','vendas','amortizacao','juros','retornado'].map(k=>[k,o[k]]));
+ const tot={efeito_mtm:at.efeito_mtm,mtm:at.mtm+mc,resultado:at.resultado+rc,mtm_caixa:mc,resultado_caixa:rc,curva:at.curva+mc,pct_pl:pp(at.mtm+mc),...pick(at),
+  tir:H.T[0],tir_cdi:H.T[1],spread:H.T[2],tir_curva:H.T[3],spread_curva:H.T[4]};tot.fluxo_liquido=tot.resultado-tot.mtm;
+ const saldos={mtm:H.SD[0],resultado:H.SD[1],fluxo_liquido:H.SD[1]-H.SD[0],pct_pl:pp(H.SD[0]),cpr_outros:H.SD[2]};
+ const mt=at.mtm+mc+saldos.mtm,rs=at.resultado+rc+saldos.resultado;
+ const total_pl={...pick(at),fluxo_liquido:rs-mt,mtm:mt,curva:at.curva+mc+saldos.mtm,efeito_mtm:at.efeito_mtm,resultado:rs,pct_pl:pp(mt)};
+ const livro=B0.livro.filter(x=>x[0]<=d).map(x=>x[1]==='FIDC PM'&&ef!==1?[...x.slice(0,6),x[6]*ef,...x.slice(7)]:x),fl={};   /* FIDC x participacao do dia */
+ for(const x of livro)(fl[x[8]]=fl[x[8]]||[]).push(x);
+ const rb=(o,f)=>o?Object.fromEntries(Object.entries(o).filter(([k])=>k<=d).map(([k,v])=>[k,f(v)])):null;
+ return VC[d]={linhas,subtotais,total_pl,total_com_caixa:tot,caixa_ativo,saldos,kpis:{pl,ativos_mtm:at.mtm,caixa_mtm:mc,resultado:tot.resultado,tir:tot.tir,spread:tot.spread,cotista:{}},
+  livro,tau:rb(B0.tau,v=>v-ta),fc:rb(B0.fc,v=>v/fc),ta:rb(B0.ta,v=>v-taa),fl,share:sh};
+}
+function vista(d){const v=d?montarData(d):B0;
+ for(const k of ['linhas','subtotais','total_pl','total_com_caixa','caixa_ativo','saldos','kpis','livro'])D[k]=v[k];
+ TAU=v.tau||{};FC=v.fc;TA=v.ta;FL=v.fl;D.meta.share=v.share;VON=!!d;KSA=undefined;OPS=null;recalcular();}
+function escolherData(d){VD=d&&d!==D.meta.base&&HI&&HI.por_data[d]?d:null;vista(ABA==='carteira'?VD:null);SUJO=new Set(ABAS.map(a=>a[0]));mostrar(ABA);if(DR)desenharGaveta();}
+function seletorData(){if(!HI)return '';const fm=new Set(Object.values(HI.datas.reduce((o,d)=>(o[d.slice(0,7)]=d,o),{})));
+ return '<span class="dsel" title="'+esc('Carteira em outra data: '+HI.regra+' ('+HI.datas.length+' datas). Fluxos, MTM (regra do zero, R6), curva e TIRs até a data escolhida.')+'">Carteira em <select class="sel" id="cdata" aria-label="Data da carteira">'+
+  '<option value="">'+dt(D.meta.base)+' · data base</option>'+HI.datas.slice().reverse().map(d=>'<option value="'+d+'"'+(d===VD?' selected':'')+'>'+dt(d)+(fm.has(d)?' · fim do mês':'')+'</option>').join('')+'</select>'+
+  (VON?' <span class="btn" data-act="database">Data base</span>':'')+'</span>';}
 
 /* ---------------- aba Livro de fluxos ---------------- */
 const LF={fonte:'',coluna:'',cat:'',q:'',de:'',ate:'',inf:0};
@@ -2543,7 +3048,7 @@ function dAtivo(r,ctx){
    (ok(sn[0][1])&&ok(r.tir)&&Math.abs(sn[0][1]-r.tir)>1e-4?'<p class="foot warn">Recalculada no navegador ('+pc(sn[0][1])+') difere da TIR do script ('+pc(r.tir)+').</p>':'');}
  const om=outras(fl,r.mtm,r.tir);
  if(sens||om)h+='<details class="more ds"><summary>Sensibilidade e outras medidas</summary>'+sens+(om?'<p class="foot" style="margin:10px 0 4px"><b>Outras medidas</b></p>'+om:'')+'</details>';
- h+=lancs(ctx,fl.length)+notas(F,(ALI[r.id]||[]).filter(a=>a.nivel==='info'));
+ h+=lancs(ctx,fl.length)+notas(F,(VON?[]:ALI[r.id]||[]).filter(a=>a.nivel==='info'));
  return {h,fl};
 }
 function dCaixa(id,ctx){
@@ -2617,7 +3122,7 @@ function qAbre(x){$('qres').classList.remove('on');$('q').blur();abrir(x.t,x.k);
 /* ---------------- navegacao: cada aba so e desenhada quando aparece ---------------- */
 const ABAS=[['carteira','Carteira',renderCarteira],['ativo','Fluxos por ativo',renderAtivo],['livro','Livro de fluxos',renderLivro],['ponte','Ponte e checagens',renderPonte],['qual','Qualidade dos dados',renderQual],['regras','Regras',renderRegras]];
 let ABA='carteira',SUJO=new Set(ABAS.map(a=>a[0]));const CK=[0,0,0,null,null];
-function mostrar(id){ABA=id;document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('on',t.id==='t_'+id));document.querySelectorAll('#nav a').forEach(a=>a.classList.toggle('on',a.dataset.tab===id));
+function mostrar(id){ABA=id;if(HI&&!!(id==='carteira'&&VD)!==VON){vista(id==='carteira'?VD:null);SUJO=new Set(ABAS.map(a=>a[0]));if(DR)desenharGaveta();}document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('on',t.id==='t_'+id));document.querySelectorAll('#nav a').forEach(a=>a.classList.toggle('on',a.dataset.tab===id));
  if(SUJO.delete(id))ABAS.find(a=>a[0]===id)[2]();else if(id==='carteira')posTabela();}
 function atualizar(){SUJO=new Set(ABAS.map(a=>a[0]));mostrar(ABA);if(DR)desenharGaveta();}   /* unidade ou taxa editada: redesenha so o visivel */
 function tema(m){document.documentElement.dataset.theme=m==='dark'?'dark':'';$('tema').title='Tema: '+(m==='dark'?'escuro':'claro')+' (clique para trocar)';}
@@ -2647,7 +3152,7 @@ function iniciar(){
   if((x=c('[data-zoom]'))){const z=+x.dataset.zoom;CS.z=z?Math.max(70,Math.min(140,CS.z+z)):100;$('zv').textContent=CS.z+'%';$('cwrap').querySelector('table').style.setProperty('--tz',CS.z/100);return posTabela();}
   if((x=c('[data-set]'))){const [k,v]=x.dataset.set.split(':');if(k==='cm'){CM=v;return renderResultado();}if(k==='cmt'){CMT=CMT?0:1;return renderResultado();}if(k==='inf'){LF.inf=LF.inf?0:1;x.classList.toggle('on',!!LF.inf);TS.ltab&&(TS.ltab.p=0);return renderLivroTab();}
    CS[k]=v==='!'?(CS[k]?0:1):v;renderBarra();return renderTabela();}
-  if((x=c('[data-act]'))){const a=x.dataset.act;if(a==='fechar')return fechar();if(a==='restaurar'){for(const k of Object.keys(EDIT))delete EDIT[k];recalcular();return atualizar();}
+  if((x=c('[data-act]'))){const a=x.dataset.act;if(a==='fechar')return fechar();if(a==='database')return escolherData(null);if(a==='restaurar'){for(const k of Object.keys(EDIT))delete EDIT[k];recalcular();return atualizar();}
    if(a==='abrirtab'){const k=DR.t+':'+DR.id;fechar();ASEL=k;delete TS.tab_l;SUJO.add('ativo');return mostrar('ativo');}
    if(a==='xlLivro')return baixarBlob('livro_altitude_'+D.meta.base+'.xlsx',buildXlsx([livroSheet(filtrarLivro(),'Livro de fluxos')]));}
   if((x=c('[data-nav]'))){const o=ordem(),i=o.indexOf(DR.id)+ +x.dataset.nav;if(o[i])abrir('a',o[i]);return;}
@@ -2663,7 +3168,7 @@ function iniciar(){
  document.addEventListener('mousedown',e=>{CK[0]=e.clientX;CK[1]=e.clientY;CK[2]=Date.now();clearTimeout(CK[3]);const x=e.target.closest&&e.target.closest('[data-cbi]');if(x){e.preventDefault();selAtivo(CBV[+x.dataset.cbi].k);}});   /* clique na linha: so um clique limpo (sem selecao, arrasto ou duplo clique) abre a ficha */
  document.addEventListener('dblclick',()=>clearTimeout(CK[3]));
  addEventListener('resize',()=>{clearTimeout(CK[4]);CK[4]=setTimeout(posTabela,80);});
- document.addEventListener('change',e=>{const t=e.target;if(t.dataset.pgs){const id=t.closest('[id]').id,st=TS[id];st.n=+t.value;st.p=0;refaz(id);}
+ document.addEventListener('change',e=>{const t=e.target;if(t.id==='cdata')return escolherData(t.value||null);if(t.dataset.pgs){const id=t.closest('[id]').id,st=TS[id];st.n=+t.value;st.p=0;refaz(id);}
   else if(t.dataset.lf&&t.tagName==='SELECT'||t.type==='date'){LF[t.dataset.lf]=t.value;TS.ltab&&(TS.ltab.p=0);renderLivroTab();}});
  document.addEventListener('input',e=>{const t=e.target;
   if(t.id==='cq'){CS.q=t.value;renderTabela();}
@@ -2807,7 +3312,9 @@ def proveniencia(opt, cache: CacheDados | None, m: dict) -> dict:
 
 def args_cli():
     p = argparse.ArgumentParser(description='Carteira do Altitude FIM com o FIDC Altitude PM explodido.')
-    p.add_argument('--ate', type=date.fromisoformat, help='Data base maxima YYYY-MM-DD. Padrao: ultima posicao valida (D-1).')
+    p.add_argument('--ate', '--data', dest='ate', type=date.fromisoformat,
+                   help='Data base AAAA-MM-DD (--data e --ate sao a mesma opcao): a ultima posicao valida ate ela. Padrao: D-1.')
+    p.add_argument('--sem-historico', action='store_true', help='Nao calcula a Carteira das outras datas (o seletor de data some).')
     p.add_argument('--xlsx', type=Path, help='Usa os extratos das abas do altitude.xlsx em vez de SQL.')
     p.add_argument('--raw-dir', type=Path, help='Reprocessa um snapshot salvo (sem SQL).')
     p.add_argument('--out-dir', type=Path, default=PASTA)
@@ -2859,7 +3366,8 @@ def main() -> None:
                                                        indent=2, ensure_ascii=False), encoding='utf-8')
         LOG.info('OK | dados brutos prontos em %.1fs', time.time() - t_sql)
     extra = carregar_atributos_xlsx(opt.atributos) if opt.atributos else None
-    m = construir(dados, ate, inferidos=not opt.sem_inferidos, ate_explicito=opt.ate is not None, atributos_extra=extra, base_tir=opt.base_tir)
+    m = construir(dados, ate, inferidos=not opt.sem_inferidos, ate_explicito=opt.ate is not None, atributos_extra=extra, base_tir=opt.base_tir,
+                  historico=not opt.sem_historico)
     if not (opt.raw_dir or opt.xlsx or opt.cache == 'so'):
         try:
             m['cotista']['cota_fechada'] = tir_cota_fechada(m['base'])
