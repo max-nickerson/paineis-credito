@@ -1,0 +1,9 @@
+config_local.py
+sql_func.py
+__pycache__/
+*.pkl
+*.parquet
+*.html
+*.xlsx
+*.csv
+cache*/
