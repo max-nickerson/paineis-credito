@@ -3191,7 +3191,8 @@ def le_cdi(ini, fim):
 
 def le_ativos_monitorados():
     if not ATIVOS_MONITORADOS.exists():
-        raise FileNotFoundError(f"Lista de ativos monitorados ausente: {ATIVOS_MONITORADOS}")
+        log(f"ATENCAO: {ATIVOS_MONITORADOS} ausente; seguindo sem ativos monitorados.")
+        return []
     values = json.loads(ATIVOS_MONITORADOS.read_text(encoding="utf-8"))
     if not isinstance(values, list) or any(
             not isinstance(c, str) or not re.fullmatch(r"[A-Z0-9]{5,12}", c) for c in values):
@@ -3218,7 +3219,11 @@ def emissores_credito(cods, cad, snd):
     for frame in EMIS_CVM:
         for r in frame.itertuples(index=False):
             adiciona(r.codigo, r.cnpj)
-    regras = json.loads(EMISSORES_CONFIRMADOS.read_text(encoding="utf-8"))
+    if EMISSORES_CONFIRMADOS.exists():
+        regras = json.loads(EMISSORES_CONFIRMADOS.read_text(encoding="utf-8"))
+    else:
+        log(f"ATENCAO: {EMISSORES_CONFIRMADOS} ausente; seguindo sem emissores confirmados.")
+        regras = {"versao": 1, "emissores": {}}
     if not isinstance(regras, dict) or regras.get("versao") != 1 or not isinstance(regras.get("emissores"), dict):
         raise ValueError("Configuracao de emissores confirmados invalida")
     ativos, warnings = {}, []
